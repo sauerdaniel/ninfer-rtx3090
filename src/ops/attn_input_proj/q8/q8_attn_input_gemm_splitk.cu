@@ -1,6 +1,8 @@
 #include "core/weight.h"
 #include "ops/attn_input_proj/q8/q8_attn_input_kernels.h"
 
+#include "ops/attn_input_proj/q8/q8_attn_input_kernels_unified.h"
+#include "ops/linear/common/route_table.h"
 #include "core/device.h"
 #include "ops/linear/q8/q8_ksplit_mma.cuh"
 #include "ops/linear/q8/q8_ksplit_grouped_mma.cuh"
@@ -113,6 +115,10 @@ void launch_companion_medium_cols(const Tensor& x, const Weight& weight, Tensor&
 
 void q8_attn_input_splitk_mma_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
                                      Tensor& k, Tensor& v, cudaStream_t stream) {
+    if (fused_route_table("unified/q8_attn_input", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_attn_input_splitk_mma_launch(x, weight, q, gate, k, v, stream);
+        return;
+    }
     if (x.ne[1] < kFirstExactCols || x.ne[1] > 64) {
         throw std::invalid_argument("Q8 attention input split-K MMA requires T=2..64");
     }
@@ -126,6 +132,10 @@ void q8_attn_input_splitk_mma_launch(const Tensor& x, const Weight& weight, Tens
 
 void q8_attn_input_splitk_mma_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k,
                                      Tensor& v, cudaStream_t stream) {
+    if (fused_route_table("unified/q8_attn_input", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_attn_input_splitk_mma_launch(x, weight, q, k, v, stream);
+        return;
+    }
     if (x.ne[1] < kFirstExactCols || x.ne[1] > 96) {
         throw std::invalid_argument("Q8 companion attention input split-K MMA requires T=2..96");
     }

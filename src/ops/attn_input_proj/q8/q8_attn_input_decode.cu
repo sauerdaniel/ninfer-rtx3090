@@ -1,6 +1,8 @@
 #include "core/weight.h"
 #include "ops/attn_input_proj/q8/q8_attn_input_kernels.h"
 
+#include "ops/attn_input_proj/q8/q8_attn_input_kernels_unified.h"
+#include "ops/linear/common/route_table.h"
 #include "core/device.h"
 #include "ops/linear/q8/q8_k2048_decode.cuh"
 
@@ -26,6 +28,10 @@ void launch_companion_decode(const Tensor& x, const Weight& weight, Tensor& q, T
 
 void q8_attn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
                                  Tensor& k, Tensor& v, cudaStream_t stream) {
+    if (fused_route_table("unified/q8_attn_input", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_attn_input_decode_launch(x, weight, q, gate, k, v, stream);
+        return;
+    }
     constexpr int kRows       = 9216;
     constexpr int kRowsPerCta = 8;
     static_assert((4096 % kRowsPerCta) == 0 && (512 % kRowsPerCta) == 0);
@@ -43,16 +49,28 @@ void q8_attn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& 
 
 void q8_attn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k,
                                  Tensor& v, cudaStream_t stream) {
+    if (fused_route_table("unified/q8_attn_input", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_attn_input_decode_launch(x, weight, q, k, v, stream);
+        return;
+    }
     launch_companion_decode<8>(x, weight, q, k, v, stream);
 }
 
 void q8_companion_attn_input_decode_r4_launch(const Tensor& x, const Weight& weight, Tensor& q,
                                               Tensor& k, Tensor& v, cudaStream_t stream) {
+    if (fused_route_table("unified/q8_attn_input", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_companion_attn_input_decode_r4_launch(x, weight, q, k, v, stream);
+        return;
+    }
     launch_companion_decode<4>(x, weight, q, k, v, stream);
 }
 
 void q8_companion_attn_input_decode_r16_launch(const Tensor& x, const Weight& weight, Tensor& q,
                                                Tensor& k, Tensor& v, cudaStream_t stream) {
+    if (fused_route_table("unified/q8_attn_input", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_companion_attn_input_decode_r16_launch(x, weight, q, k, v, stream);
+        return;
+    }
     launch_companion_decode<16>(x, weight, q, k, v, stream);
 }
 

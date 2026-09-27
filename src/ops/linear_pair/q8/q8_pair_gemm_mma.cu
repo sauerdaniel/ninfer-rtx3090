@@ -3,6 +3,8 @@
 
 #include "ops/common/math.h"
 #include "ops/linear_pair/q8/q8_pair_kernels.h"
+#include "ops/linear_pair/q8/q8_pair_kernels_unified.h"
+#include "ops/linear/common/route_table.h"
 #include "core/device.h"
 #include "core/tensor.h"
 #include "ops/linear/q8/q8_rowsplit_gemm_simt.cuh"
@@ -84,18 +86,33 @@ void launch_two_simt(bool full, const Tensor& x, const Weight& first_weight,
 void q8_pair_simt_r8_c4_launch(bool full, const Tensor& x, const Weight& first_weight,
                                const Weight& second_weight, Tensor& first_out, Tensor& second_out,
                                cudaStream_t stream) {
+    if (fused_route_table("unified/q8_linear_pair", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_pair_simt_r8_c4_launch(x, first_weight, second_weight, first_out, second_out,
+                                           stream);
+        return;
+    }
     launch_two_simt<4>(full, x, first_weight, second_weight, first_out, second_out, stream);
 }
 
 void q8_pair_gemm_mma_r32_c64_launch(bool full, const Tensor& x, const Weight& first_weight,
                                      const Weight& second_weight, Tensor& first_out,
                                      Tensor& second_out, cudaStream_t stream) {
+    if (fused_route_table("unified/q8_linear_pair", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_pair_gemm_mma_r32_c64_launch(full, x, first_weight, second_weight, first_out,
+                                                 second_out, stream);
+        return;
+    }
     launch_tile<64>(full, x, first_weight, second_weight, first_out, second_out, stream);
 }
 
 void q8_pair_gemm_mma_r32_c128_launch(bool full, const Tensor& x, const Weight& first_weight,
                                       const Weight& second_weight, Tensor& first_out,
                                       Tensor& second_out, cudaStream_t stream) {
+    if (fused_route_table("unified/q8_linear_pair", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_pair_gemm_mma_r32_c128_launch(full, x, first_weight, second_weight, first_out,
+                                                  second_out, stream);
+        return;
+    }
     launch_tile<128>(full, x, first_weight, second_weight, first_out, second_out, stream);
 }
 

@@ -1,6 +1,8 @@
 #include "core/weight.h"
 #include "ops/linear_add/q8/q8_linear_add_kernels.h"
 
+#include "ops/linear_add/q8/q8_linear_add_kernels_unified.h"
+#include "ops/linear/common/route_table.h"
 #include "core/device.h"
 #include "ops/linear/q8/q8_ksplit_mma.cuh"
 #include "ops/linear/q8/q8_ksplit_grouped_mma.cuh"
@@ -107,6 +109,10 @@ void dispatch_medium_shape(const Tensor& x, const Weight& weight, Tensor& residu
 
 void q8_linear_add_splitk_mma_launch(const Tensor& x, const Weight& weight, Tensor& residual_out,
                                      cudaStream_t stream) {
+    if (fused_route_table("unified/q8_linear_add", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_linear_add_splitk_mma_launch(x, weight, residual_out, stream);
+        return;
+    }
     if (x.ne[1] < kFirstExactCols || x.ne[1] > 48) {
         throw std::invalid_argument("Q8 linear_add split-K MMA requires exact T=2..48");
     }
@@ -142,6 +148,10 @@ void q8_linear_add_splitk_mma_launch(const Tensor& x, const Weight& weight, Tens
 
 void q8_linear_add_medium_splitk_launch(const Tensor& x, const Weight& weight, Tensor& residual_out,
                                         cudaStream_t stream) {
+    if (fused_route_table("unified/q8_linear_add", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_linear_add_medium_splitk_launch(x, weight, residual_out, stream);
+        return;
+    }
     const std::int32_t t = x.ne[1];
     if ((weight.k != 4096 && weight.k != 6144) || t < 49 || t > 128) {
         throw std::invalid_argument("Q8 linear_add medium split-K requires T=49..128");

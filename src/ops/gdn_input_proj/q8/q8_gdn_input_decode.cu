@@ -1,6 +1,8 @@
 #include "core/weight.h"
 #include "ops/gdn_input_proj/q8/q8_gdn_input_kernels.h"
 
+#include "ops/gdn_input_proj/q8/q8_gdn_input_kernels_unified.h"
+#include "ops/linear/common/route_table.h"
 #include "core/device.h"
 #include "ops/gdn_input_proj/gdn_conv.cuh"
 #include "ops/linear/q8/q8_k2048_decode.cuh"
@@ -55,6 +57,10 @@ make_conv_epilogue(const Tensor& conv_weight, Tensor& conv_states, const Tensor&
 
 void q8_gdn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                 cudaStream_t stream) {
+    if (fused_route_table("unified/q8_gdn_input", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_gdn_input_decode_launch(x, weight, qkv, z, stream);
+        return;
+    }
     constexpr int kRows       = 12288;
     constexpr int kRowsPerCta = 8;
     static_assert((8192 % kRowsPerCta) == 0 && (4096 % kRowsPerCta) == 0);
@@ -71,6 +77,12 @@ void q8_gdn_input_decode_conv_snapshot_launch(
     const Tensor& x, const Weight& weight, const Tensor& conv_weight, Tensor& conv_states,
     const Tensor& valid_columns, const Tensor& initial_slot, const Tensor& snapshot_base_slot,
     Tensor& query, Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream) {
+    if (fused_route_table("unified/q8_gdn_input", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_gdn_input_decode_conv_snapshot_launch(
+            x, weight, conv_weight, conv_states, valid_columns, initial_slot, snapshot_base_slot,
+            query, key, value, z, stream);
+        return;
+    }
     constexpr int kRows       = 12288;
     constexpr int kRowsPerCta = 8;
     const Output ignored_output{static_cast<__nv_bfloat16*>(query.data),

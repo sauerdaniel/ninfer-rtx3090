@@ -2,6 +2,8 @@
 #include "ops/linear_pair/q8/q8_pair_kernels.h"
 #include "ops/linear_pair/q8/q8_pair_plan.h"
 
+#include "ops/linear_pair/q8/q8_pair_kernels_unified.h"
+#include "ops/linear/common/route_table.h"
 #include "core/device.h"
 #include "ops/linear/q8/q8_ksplit_mma.cuh"
 #include "ops/linear/q8/q8_ksplit_grouped_mma.cuh"
@@ -113,6 +115,11 @@ void launch_medium(const Tensor& x, const Weight& first_weight, const Weight& se
 void q8_pair_splitk_exact_t_launch(const Tensor& x, const Weight& first_weight,
                                    const Weight& second_weight, Tensor& first_out,
                                    Tensor& second_out, cudaStream_t stream) {
+    if (fused_route_table("unified/q8_linear_pair", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_pair_splitk_exact_t_launch(x, first_weight, second_weight, first_out,
+                                               second_out, stream);
+        return;
+    }
     if (x.ne[0] != kHidden || x.ne[1] < kFirstExactT || x.ne[1] > kLastExactT ||
         first_out.ne[0] != kRows || first_out.ne[1] != x.ne[1] || second_out.ne[0] != kRows ||
         second_out.ne[1] != x.ne[1]) {
@@ -126,6 +133,11 @@ void q8_pair_splitk_exact_t_launch(const Tensor& x, const Weight& first_weight,
 void q8_pair_splitk_medium_launch(Q8PairScheduleId schedule, const Tensor& x,
                                   const Weight& first_weight, const Weight& second_weight,
                                   Tensor& first_out, Tensor& second_out, cudaStream_t stream) {
+    if (fused_route_table("unified/q8_linear_pair", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_pair_splitk_medium_launch(schedule, x, first_weight, second_weight, first_out,
+                                              second_out, stream);
+        return;
+    }
     if (x.ne[0] != kHidden || x.ne[1] < 33 || first_out.ne[0] != kRows ||
         first_out.ne[1] != x.ne[1] || second_out.ne[0] != kRows || second_out.ne[1] != x.ne[1]) {
         throw std::invalid_argument("Q8 medium pair requires [1024,2048] and T>=33");

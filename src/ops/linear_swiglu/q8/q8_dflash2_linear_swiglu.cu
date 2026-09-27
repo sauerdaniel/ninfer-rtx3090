@@ -1,6 +1,8 @@
 #include "core/weight.h"
 #include "ops/linear_swiglu/q8/q8_linear_swiglu_kernels.h"
 
+#include "ops/linear_swiglu/q8/q8_linear_swiglu_kernels_unified.h"
+#include "ops/linear/common/route_table.h"
 #include "core/device.h"
 #include "core/pdl.cuh"
 #include "ops/linear/q8/q8_ksplit_config.h"
@@ -57,6 +59,10 @@ constexpr auto kLaunchers = make_launchers(std::make_index_sequence<kLastSmallT 
 
 void q8_dflash2_linear_swiglu_small_t_launch(const Tensor& x, const Weight& weight, Tensor& out,
                                              cudaStream_t stream) {
+    if (fused_route_table("unified/q8_linear_swiglu", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::q8_dflash2_linear_swiglu_small_t_launch(x, weight, out, stream);
+        return;
+    }
     if (x.ne[1] < kFirstSmallT || x.ne[1] > kLastSmallT) {
         throw std::invalid_argument("Q8 DFlash2 LinearSwiGLU small-T: unsupported T");
     }
