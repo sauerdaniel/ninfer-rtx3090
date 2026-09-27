@@ -1,3 +1,5 @@
+#include "ops/linear/common/route_table.h"
+#include "ops/linear_add/bf16/bf16_linear_add_plan_unified.h"
 #include "core/weight.h"
 #include "ops/linear_add/bf16/bf16_linear_add_plan.h"
 
@@ -37,6 +39,10 @@ const char* bf16_linear_add_schedule_name(Bf16LinearAddScheduleId schedule) noex
 
 void bf16_linear_add_dispatch(const Tensor& x, const Weight& weight, Tensor& residual,
                               cudaStream_t stream) {
+    if (fused_route_table("unified/bf16_linear_add", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::bf16_linear_add_dispatch(x, weight, residual, stream);
+        return;
+    }
     switch (bf16_linear_add_select(weight.n, weight.k, x.ne[1])) {
     case Bf16LinearAddScheduleId::Decode:
         bf16_linear_add_decode_launch(x, weight, residual, stream);

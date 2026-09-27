@@ -1,3 +1,5 @@
+#include "ops/linear/common/route_table.h"
+#include "ops/attn_input_proj/bf16/bf16_attn_input_plan_unified.h"
 #include "core/weight.h"
 #include "ops/attn_input_proj/bf16/bf16_attn_input_plan.h"
 
@@ -5,6 +7,10 @@ namespace ninfer::ops::detail {
 
 void bf16_attn_input_dispatch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
                               Tensor& k, Tensor& v, cudaStream_t stream) {
+    if (fused_route_table("unified/bf16_attn_input", x.ne[1]) == LinearRouteTable::Unified) {
+        unified::bf16_attn_input_dispatch(x, weight, q, gate, k, v, stream);
+        return;
+    }
     if (x.ne[1] == 1) {
         bf16_attn_input_decode_launch(x, weight, q, gate, k, v, stream);
         return;
