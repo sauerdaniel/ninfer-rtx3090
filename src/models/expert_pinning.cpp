@@ -39,7 +39,20 @@ void order_pinned_experts(artifact::MaterializationPlan& plan, DeviceContext& de
     // An explicit cache (--expert-cache-mib, or a family's own sizing like Mistral 5's) is the
     // figure to skip: the half-of-free estimate above only stands in for one.
     if (options.cache_bytes) { cache = *options.cache_bytes; }
-    for (const auto& [layer, expert] : pinning_order(*profile, cache / (bytes / count))) {
+    const auto skip = cache / (bytes / count);
+    auto order = pinning_order(*profile, family == "mistral5" ? 0 : skip);
+    if (family == "mistral5") {
+        // ExpertDelivery::prime compares raw counts, not per-layer shares. Recorded
+        // profiles may have unequal totals. Match the same layer/expert tie break too.
+        std::sort(order.begin(), order.end(), [&](auto a, auto b) {
+            const auto x = (*profile)[a.first][a.second], y = (*profile)[b.first][b.second];
+            return x == y ? a < b : x > y;
+        });
+        const auto mid = order.begin() + std::ptrdiff_t(std::min<std::size_t>(skip, order.size()));
+        std::reverse(order.begin(), mid);
+        std::rotate(order.begin(), mid, order.end());
+    }
+    for (const auto& [layer, expert] : order) {
         const ExpertPieces& pieces = experts[layer][expert];
         plan.pinned_pieces.insert(plan.pinned_pieces.end(), pieces.begin(), pieces.end());
     }

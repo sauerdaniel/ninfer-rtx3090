@@ -269,7 +269,8 @@ struct Executor::Impl {
         if (options.expert_parallel) { plan_ranges(); }
         span_tokens = plan_span();
         if (m.coded) {
-            const std::int64_t band = m.head.coded ? std::int64_t(kHeadRows) * hidden : 0;
+            const std::int64_t band =
+                (m.head.coded || m.head.bits) ? std::int64_t(kHeadRows) * hidden : 0;
             const std::int64_t span = span_tokens > n ? layer_values() : 0;
             reserve(words, std::max({m.coded_values, band, span}) * sizeof(B));
         }

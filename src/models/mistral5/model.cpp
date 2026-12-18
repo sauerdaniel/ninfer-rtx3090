@@ -121,7 +121,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
                             const std::filesystem::path& routing_profile,
                             std::optional<std::uint64_t> expert_cache_bytes,
-                            std::uint32_t max_context, int dense_bits, bool mtp,
+                            std::uint32_t max_context, int dense_bits, bool head_q6, bool mtp,
                             bool draft_head, bool vision, bool host_embedding,
                             DeviceContext& device, const StartupObserver* observer) {
     const auto& c = reader.directory().component("text").config;
@@ -208,9 +208,9 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     // its 12-bit blocks decoded here) are read from the files as it is bound, encoded, uploaded
     // and dropped: no BF16 device or host copy stays. `kind` selects the mix's width.
     const auto bind_dense = [&](Matrix& slot, const std::string& name, artifact::Shape shape,
-                                const char* kind) {
-        int bits = dense_bits;
-        if (dense_bits == -1) { // the mix: the wide readers at 6, the rest at 8
+                                const char* kind, int head_bits = 0) {
+        int bits = &slot == &out.head ? head_bits : dense_bits;
+        if (bits == -1) { // the mix: the wide readers at 6, the rest at 8
             bits = std::string_view(kind) == "mixer" || std::string_view(kind) == "index" ||
                            std::string_view(kind) == "mtp"
                        ? 8
@@ -259,13 +259,18 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         slot.bits   = bits;
         slot.values = rows * cols;
         out.coded   = true; // a wide call decodes it like a coded matrix (executor's words)
-        out.coded_values = std::max(out.coded_values, slot.values);
+        if (&slot != &out.head) { out.coded_values = std::max(out.coded_values, slot.values); }
         out.dense_storage.push_back(std::move(storage));
     };
     const auto table =
         bind(out.embedding, "tok_embeddings/weight", {vocab, hidden}, QType::BF16,
              host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
-    bind(out.head, "output/weight", {vocab, hidden});
+    const int head_bits = head_q6 ? 6 : 0;
+    bind_dense(out.head, "output/weight", {vocab, hidden}, "head", head_bits);
+    if (head_bits) {
+        std::fprintf(stderr, "Mistral 5: output head %d bits, %.0f MiB\n", head_bits,
+                     double(kernels::rows_bytes(head_bits, vocab, hidden)) / 1048576);
+    }
     bind(out.norm, "norm/weight", {hidden});
     bind(out.readout, "wide_residual_readout/read_logit", {3});
     std::vector<ExpertBankReferences> banks;
@@ -414,8 +419,12 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             // reserve) and the sequence state, which grows with the context. Measured on an
             // RTX 3090: the state was 382 MiB at 64K tokens and 1366 MiB at 256K (5248 bytes a
             // token and 54 MiB), and 5632 MiB in all left no hot expert without a place at 64K.
-            constexpr std::uint64_t kFixed = 5304ULL << 20, kStateBytesPerToken = 5248;
-            const std::uint64_t after = kFixed + kStateBytesPerToken * max_context;
+            // Free memory already excludes the re-packed dense weights. The two prefill
+            // banks can lend slots during decode, but are not permanent homes. Allow for
+            // allocation rounding, and never subtract the short-context KV loan here.
+            constexpr std::uint64_t kFixed = 5344ULL << 20, kStateBytesPerToken = 5248;
+            const std::uint64_t after = kFixed + kStateBytesPerToken * max_context +
+                                        (mtp ? (64ULL << 20) + 1280ULL * max_context : 0);
             assumed = free > planned + after ? free - planned - after : 0;
             std::fprintf(stderr,
                          "Mistral 5: pinning assumes a %.0f MiB expert cache (%.0f MiB free, "
