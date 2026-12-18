@@ -19,7 +19,7 @@
 namespace ninfer::models::mistral5::kernels {
 namespace {
 
-constexpr int kRows = 64, kPairs = 128, kCols = 32, kPitch = kCols + 8, kWarps = 8, kStages = 3;
+constexpr int kRows = 64, kPairs = 64, kCols = 32, kPitch = kCols + 8, kWarps = 8, kStages = 3;
 constexpr int kBlock = 17;
 
 __device__ __forceinline__ float block_scale(unsigned exponent) {
@@ -38,11 +38,11 @@ __device__ __forceinline__ void codes_bf16(unsigned codes, int shift, unsigned& 
     b                   = __byte_perm(low, high, 0x7362);
 }
 
-// Block (row tile, active slot): 64 rows of one expert against its pairs, 128 at a time. Thread
+// Block (row tile, active slot): 64 rows of one expert against its pairs, 64 at a time. Thread
 // (row, quarter) unpacks eight codes of its row a step, from two aligned words loaded two steps
 // ahead; the pairs' inputs arrive with cp.async.
 template <int K, int N, bool Up>
-__global__ void __launch_bounds__(kWarps * 32, 2)
+__global__ void __launch_bounds__(kWarps * 32, 3)
     grouped_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
                    const int* __restrict__ sorted, const int* __restrict__ active,
                    const int* __restrict__ active_count, const B* __restrict__ x,
@@ -56,7 +56,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     __shared__ __align__(16) B xs[kStages][kPairs][kPitch];
     const int e = active[blockIdx.y], begin = bounds[e], end = bounds[e + 1];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
-    const int wm = warp & 1, wn = warp >> 1, row0 = blockIdx.x * kRows;
+    const int wm = warp & 3, wn = warp >> 2, row0 = blockIdx.x * kRows;
     const int own = tid >> 2, quarter = tid & 3;
     const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                           : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
@@ -88,66 +88,47 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     };
     for (int g = begin; g < end; g += kPairs) {
         const int n = min(kPairs, end - g);
-        const B* from[2];
-#    pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int p = 64 * i + own;
-            from[i] = p < n ? x + std::int64_t(Up ? sorted[g + p] / selected : sorted[g + p]) * K +
-                                  8 * quarter
-                            : nullptr;
-        }
+        const int pair = own < n ? sorted[g + own] : 0;
+        const B* from = x + std::int64_t(Up ? pair / selected : pair) * K + 8 * quarter;
         const auto load = [&](int step) {
-            if (step < kSteps) {
-#    pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    if (from[i]) {
-                        ops::cp_async<16, ops::Cache::cg>(
-                            &xs[step % kStages][64 * i + own][8 * quarter], from[i] + step * kCols);
-                    }
-                }
+            if (step < kSteps && own < n) {
+                ops::cp_async<16, ops::Cache::cg>(
+                    &xs[step % kStages][own][8 * quarter], from + step * kCols);
             }
             ops::cp_commit();
         };
         const bool computes = 32 * wn < n;
-        float acc[2][4][4];
-#    pragma unroll
-        for (int i = 0; i < 32; ++i) { acc[i / 16][i / 4 % 4][i % 4] = 0.f; }
+        float acc[4][4]{};
         const auto run = [&](int step) {
             if (!computes) { return; }
             const auto& a_rows = ws[step & 1];
             const auto& b_rows = xs[step % kStages];
-            float part[2][4][4];
-#    pragma unroll
-            for (int i = 0; i < 32; ++i) { part[i / 16][i / 4 % 4][i % 4] = 0.f; }
+            float part[4][4]{};
 #    pragma unroll
             for (int k = 0; k < kCols; k += 16) {
-                unsigned a[2][4], b[4][2];
+                unsigned a[4], b[4][2];
+                ops::ldmatrix_x4(a[0], a[1], a[2], a[3],
+                    ops::smem_addr(&a_rows[16 * wm + (lane & 15)][k + 8 * (lane >> 4)]));
 #    pragma unroll
                 for (int m = 0; m < 2; ++m) {
-                    ops::ldmatrix_x4(
-                        a[m][0], a[m][1], a[m][2], a[m][3],
-                        ops::smem_addr(
-                            &a_rows[32 * wm + 16 * m + (lane & 15)][k + 8 * (lane >> 4)]));
                     ops::ldmatrix_x4(
                         b[2 * m][0], b[2 * m][1], b[2 * m + 1][0], b[2 * m + 1][1],
                         ops::smem_addr(&b_rows[32 * wn + 16 * m + (lane & 7) + 8 * (lane >> 4)]
                                               [k + 8 * ((lane >> 3) & 1)]));
                 }
 #    pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    auto& c       = part[i / 4][i % 4];
-                    const auto& u = a[i / 4];
-                    ops::mma_bf16(c[0], c[1], c[2], c[3], u[0], u[1], u[2], u[3], b[i % 4][0],
-                                  b[i % 4][1]);
+                for (int i = 0; i < 4; ++i) {
+                    auto& c = part[i];
+                    ops::mma_bf16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b[i][0], b[i][1]);
                 }
             }
 #    pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float scale = scales[step & 1][32 * wm + 16 * (i / 2) + 8 * (i % 2) + gid];
+            for (int i = 0; i < 2; ++i) {
+                const float scale = scales[step & 1][16 * wm + 8 * i + gid];
 #    pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    float& sum = acc[i / 2][j / 2][2 * (i % 2) + j % 2];
-                    sum        = fmaf(part[i / 2][j / 2][2 * (i % 2) + j % 2], scale, sum);
+                    float& sum = acc[j / 2][2 * i + j % 2];
+                    sum        = fmaf(part[j / 2][2 * i + j % 2], scale, sum);
                 }
             }
         };
@@ -176,12 +157,11 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
         for (int j = 0; j < 8; ++j) {
             const int p = 32 * wn + 8 * (j / 2) + 2 * tig + j % 2;
             if (p >= n) { continue; }
-            B* out = y + std::int64_t(sorted[g + p]) * N + row0 + 32 * wm + gid;
+            B* out = y + std::int64_t(sorted[g + p]) * N + row0 + 16 * wm + gid;
 #    pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float sum                 = acc[i / 2][j / 2][2 * (i % 2) + j % 2];
-                out[16 * (i / 2) + 8 * (i % 2)] =
-                    __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+            for (int i = 0; i < 2; ++i) {
+                const float sum = acc[j / 2][2 * i + j % 2];
+                out[8 * i] = __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
             }
         }
     }
