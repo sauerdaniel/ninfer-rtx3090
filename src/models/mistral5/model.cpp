@@ -1,9 +1,12 @@
 #include "models/mistral5/model.h"
 #include "artifact/views.h"
+#include "core/device_launch.h"
 #include "core/weight_view.h"
+#include "models/expert_pinning.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <type_traits>
 #include <utility>
 
@@ -19,7 +22,9 @@ bool is_mistral5(const artifact::Reader& reader) {
 
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
-                            bool mtp, bool draft_head, bool vision, bool host_embedding,
+                            const std::filesystem::path& routing_profile,
+                            std::optional<std::uint64_t> expert_cache_bytes,
+                            std::uint32_t max_context, bool mtp, bool draft_head, bool vision, bool host_embedding,
                             DeviceContext& device, const StartupObserver* observer) {
     const auto& c = reader.directory().component("text").config;
     const auto& g = c.at("gdp");
@@ -237,8 +242,37 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     }
     StoredExpertBanks stored(reader, banks,
                              {.experts = experts, .width = width, .input = latent, .gated = false});
-    out.backing = artifact::materialize(reader, std::move(binder).finish(), device, observer,
-                                        nullptr, {.files_after_bytes = host_bytes});
+    auto plan = std::move(binder).finish();
+    if (placement == ExpertResidency::Host) {
+        // The device cache the pinning may assume, since it leaves those experts out of host
+        // memory: what is free after the plan's device weights, less what the executor then takes
+        // (KV, workspace, the layer banks and the cache's reserve). An expert assumed cached that
+        // finds no slot is read from the files at every miss, so this stays under the cache the
+        // executor logs; a lower figure only duplicates experts in host memory.
+        std::optional<std::uint64_t> assumed = expert_cache_bytes;
+        if (!assumed) {
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            const std::uint64_t planned = plan.device_capacity(0);
+            // What the executor then takes: a fixed part (workspace, layer banks, the cache's
+            // reserve) and the sequence state, which grows with the context. Measured on an
+            // RTX 3090: the state was 382 MiB at 64K tokens and 1366 MiB at 256K (5248 bytes a
+            // token and 54 MiB), and 5632 MiB in all left no hot expert without a place at 64K.
+            constexpr std::uint64_t kFixed = 5304ULL << 20, kStateBytesPerToken = 5248;
+            const std::uint64_t after = kFixed + kStateBytesPerToken * max_context;
+            assumed = free > planned + after ? free - planned - after : 0;
+            std::fprintf(stderr,
+                         "Mistral 5: pinning assumes a %.0f MiB expert cache (%.0f MiB free, "
+                         "%.0f MiB of device weights planned)\n",
+                         double(*assumed) / 1048576, double(free) / 1048576,
+                         double(planned) / 1048576);
+        }
+        // The most routed experts first across every layer, not the artifact's first banks whole.
+        order_pinned_experts(plan, device, reader, "mistral5", stored.pieces(),
+                             {.profile = routing_profile, .cache_bytes = assumed});
+    }
+    out.backing = artifact::materialize(reader, std::move(plan), device, observer, nullptr,
+                                        {.files_after_bytes = host_bytes});
     for (const auto& [slot, id] : pending) { *slot = out.backing.device_parent(id).data; }
     if (host_embedding) {
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;

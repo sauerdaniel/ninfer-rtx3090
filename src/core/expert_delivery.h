@@ -99,6 +99,9 @@ struct ExpertDeliveryOptions {
     // keep_free_bytes free after physical allocation rounding.
     std::optional<std::uint64_t> cache_bytes;
     std::uint64_t keep_free_bytes = 512ULL << 20;
+    // prime(): a profile expert placed in a slot that has no copy in host memory (the pinned block
+    // left it to this cache) keeps the slot: the tier never takes it as a victim.
+    bool lock_primed = false;
     std::uint64_t staging_bytes = 128ULL << 20; // disk only, two pinned halves
     // Disk only: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads disk{};

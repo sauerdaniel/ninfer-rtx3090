@@ -114,7 +114,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
-                      mtp, draft_head, options.enable_vision,
+                      hybrid.routing_profile, options.expert_cache_bytes, options.max_context, mtp,
+                      draft_head,
+                      options.enable_vision,
                       options.embedding_residency == EmbeddingResidency::Host, device,
                       &options.startup_observer);
     device.synchronize();
@@ -159,6 +161,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
     run.expert_cache_bytes = options.expert_cache_bytes;
+    run.expert_lock        = hybrid.lock_cache;
     run.expert_dma_share   = hybrid.dma_share;
     run.expert_cpu_threads = hybrid.cpu_threads;
     run.disk               = {hybrid.mirror, hybrid.direct};

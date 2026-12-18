@@ -2550,6 +2550,38 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
             p.tier->seed(li, counts[li], float(p.options.top_k));
         }
     }
+    if (p.options.lock_primed) {
+        // The tier takes victims and candidates among Held and Out experts only, so Pending names
+        // an expert to neither; its slot is not pending, and calls read it as any other. Without
+        // the lock such an expert could lose its slot and come back from the artifact's files at
+        // every later miss. `stranded`: experts hotter than the first one host memory holds that
+        // found no slot, so they are in neither (the pinning assumed a larger cache than this).
+        std::size_t locked = 0, placed = 0, stranded = 0;
+        bool before_host = true;
+        for (const auto& [count, li, e] : ranked) {
+            const auto& blobs = p.layers[li].source.experts[std::size_t(e)];
+            const bool in_host = std::none_of(
+                blobs.begin(), blobs.end(), [](const ExpertBlob& blob) { return blob.pinned == nullptr; });
+            if (in_host) { before_host = false; }
+            if (p.layers[li].slot_of[std::size_t(e)] < 0) {
+                stranded += before_host && !in_host;
+                continue;
+            }
+            ++placed;
+            if (!in_host) {
+                p.tier->set(li, e, ExpertTier::State::Pending);
+                ++locked;
+            }
+        }
+        std::fprintf(stderr, "expert delivery: locked %zu of %zu profile experts in the cache\n",
+                     locked, placed);
+        if (stranded != 0) {
+            std::fprintf(stderr,
+                         "expert delivery: WARNING %zu hot experts are in neither the cache nor "
+                         "host memory\n",
+                         stranded);
+        }
+    }
     p.counters = p.counters + delta;
 }
 

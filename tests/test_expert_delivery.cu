@@ -461,8 +461,12 @@ int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path&
 // count as misses that need no admission) and the next such call hits them. Without top_k nothing
 // moves: a miss takes a slot only from the coldest experts as the last pass ended, and no pass has
 // ended since prime(), so both calls routing experts 8 and 9 miss them.
+//
+// `lock` (ExpertDeliveryOptions::lock_primed): a primed expert with no host copy keeps its slot, so
+// the settle cannot give it to the prompt's experts. The disk fixture has no host copies, so there
+// nothing moves, whatever top_k; the host fixture's experts all have one, so the lock changes nothing.
 int prompt_settle(DeviceContext& device, bool disk, std::uint32_t top_k,
-                  const std::filesystem::path& path) {
+                  const std::filesystem::path& path, bool lock = false) {
     Fixture fixture(disk, path);
     ExpertDeliveryOptions options;
     options.copy_kernel = copy_kernel;
@@ -470,6 +474,7 @@ int prompt_settle(DeviceContext& device, bool disk, std::uint32_t top_k,
     options.pair_capacity = kPairs;
     options.cache_bytes   = 6ULL << 20;
     options.top_k         = top_k;
+    options.lock_primed   = lock;
     options.tier          = {.every = 4, .decay = 0.75F, .min_gain = 1.5F, .gain_ratio = 1.5F};
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     // Expert e < 8 routed 100 - e times: a layer holds its lowest experts, the highest of them
@@ -518,16 +523,17 @@ int prompt_settle(DeviceContext& device, bool disk, std::uint32_t top_k,
     visited.copy_to_host(&count, 8);
     // Every layer holds about as many slots as any other; the call routing 0 and 1 keeps theirs.
     const std::uint64_t per_layer = primed.cache_slots / kLayers;
-    const bool placed = top_k != 0 ? settled.admissions >= 2 && answered.hits == 2 &&
+    const bool moves  = top_k != 0 && !(lock && disk);
+    const bool placed = moves ? settled.admissions >= 2 && answered.hits == 2 &&
                                          answered.misses == 0
                                    : settled.admissions == 0 && answered.hits == 0 &&
                                          answered.misses == 2;
     const bool ok = !bad && count == 4ULL * kPairs && per_layer >= 4 && per_layer < 8 &&
                     settled.hits == 2 && settled.misses == 0 && first.misses == 2 &&
                     first.admissions == 0 && placed;
-    std::printf("%s prompt settle top_k=%u bad=%llu pairs=%llu slots=%u settled %llu, first reply "
-                "admitted %llu, next reply hits=%llu misses=%llu %s\n",
-                disk_label(disk), top_k, bad, count, primed.cache_slots,
+    std::printf("%s prompt settle top_k=%u lock=%d bad=%llu pairs=%llu slots=%u settled %llu, first "
+                "reply admitted %llu, next reply hits=%llu misses=%llu %s\n",
+                disk_label(disk), top_k, int(lock), bad, count, primed.cache_slots,
                 (unsigned long long)settled.admissions, (unsigned long long)first.admissions,
                 (unsigned long long)answered.hits, (unsigned long long)answered.misses,
                 ok ? "PASS" : "FAIL");
@@ -1447,6 +1453,7 @@ int main(int argc, char** argv) {
                 failures += span_prefetch(device, disk, path);
                 failures += lent_landing(device, disk, path);
                 for (const std::uint32_t top_k : {0U, 8U}) { failures += prompt_settle(device, disk, top_k, path); }
+                failures += prompt_settle(device, disk, 8, path, true);
             }
             // Disk experts read directly (into the host window), from a drive mirror, and both.
             for (const auto& reads : {ExpertDiskReads{{}, ExpertDirect::On, true},

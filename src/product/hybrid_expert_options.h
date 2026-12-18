@@ -64,7 +64,10 @@ inline constexpr const char* kHybridExpertHelp =
     "                                runs (default 2 with the automatic cache, which holds them\n"
     "                                as expert cache slots between prompts, else 1)\n"
     "  --expert-cache-adaptive       replace cold cached experts between calls;\n"
-    "                                changes the CPU/GPU arithmetic partition\n";
+    "                                changes the CPU/GPU arithmetic partition\n"
+    "  --expert-lock                 Mistral 5 Nano host experts: profile experts that the\n"
+    "                                pinned block left to the device cache keep their slot,\n"
+    "                                so a miss never reads them back from the files\n";
 
 template<class Value>
 bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& out, Value&& value) {
@@ -158,6 +161,7 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
         }
     } else if (switch_option(option, "expert-cache-adaptive",
                              [&](bool on) { out.adaptive_cache = on; })) {
+    } else if (switch_option(option, "expert-lock", [&](bool on) { out.lock_cache = on; })) {
     } else if (option == "--expert-profile" || option == "--expert-profile-out") {
         const std::string path(value());
         if (path.empty()) { throw std::invalid_argument(std::string(option) + " takes a file path"); }

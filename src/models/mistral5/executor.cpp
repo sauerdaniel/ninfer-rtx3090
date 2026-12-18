@@ -295,6 +295,7 @@ struct Executor::Impl {
             transport.pair_capacity = options.prefill_chunk * selected;
             transport.top_k         = selected;
             transport.cache_bytes   = options.expert_cache_bytes;
+            transport.lock_primed   = options.expert_lock;
             transport.disk          = options.disk;
             transport.device_waits  = options.cuda_graphs;
             const float dma_share   = options.expert_dma_share.value_or(0.F);
