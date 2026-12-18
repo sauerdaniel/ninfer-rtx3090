@@ -371,6 +371,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
             artifact::Reader(options.artifact_path).directory().components.contains("mtp")) {
             speculative.backend      = SpeculativeBackend::Mtp;
             speculative.draft_tokens = SpeculativeOptions::kAutomaticNanoDraftTokens;
+            if (speculative.lookup_ngram == 0) {
+                speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
+            }
         }
         return options;
     }

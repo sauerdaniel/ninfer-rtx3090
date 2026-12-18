@@ -429,7 +429,7 @@ MTP only: the draft head attends to the first 64 keys and the newest `N` before 
 
 #### `--lookup-ngram`
 
-`--lookup-ngram N` · **Default** `0` (off); without `--spec` `8` for Flint at `--max-concurrency 1`, and on one device beside the automatic MTP of Qwen4-35B-A3B (with device experts up to `--max-concurrency 32`, with host experts at `1`) and of Gemma 4 26B-A4B with device experts at `--max-concurrency 1`
+`--lookup-ngram N` · **Default** `0` (off); without `--spec` `8` for Flint at `--max-concurrency 1`, and on one device beside the automatic MTP of Qwen4-35B-A3B (with device experts up to `--max-concurrency 32`, with host experts at `1`) and of Gemma 4 26B-A4B with device experts at `--max-concurrency 1`, and beside Mistral 5 Nano's automatic MTP
 
 Context-lookup drafting alongside `--spec` (Flint, DeepSeek-V4.1 and Inkling 2 without it; DeepSeek-V4.1 refuses it beside `--spec dspark`): the last `N` tokens are matched against the sequence so far and what followed is proposed (up to `--lookup-draft-tokens`), from the occurrence the sequence was already copying while it still matches, for 64 tokens past an edit from the nearest occurrence of its last four tokens within 64 positions of that copy (`N` above 4), else from the newest; exact, since verification rejects a wrong guess.
 

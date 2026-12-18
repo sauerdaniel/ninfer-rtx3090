@@ -128,7 +128,8 @@ struct SpeculativeOptions {
     // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
     // kAutomaticDSparkMinP; Mistral 5 Nano at max_concurrency 1 with device experts with its MTP
-    // block, kAutomaticNanoDraftTokens a round; others run without drafts. options() report the
+    // block, kAutomaticNanoDraftTokens a round and kAutomaticLookupNgram lookup unless set.
+    // Others run without drafts. options() report the
     // backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
