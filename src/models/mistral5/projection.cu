@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ninfer::models::mistral5::kernels {
 namespace {
@@ -421,21 +422,21 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
                     sum[r][t] = f;
                 }
             }
-            return;
-        }
+        } else {
 #pragma unroll
-        for (int r = 0; r < kWarpRows; ++r) {
-            float weight[8];
-            z.w.values(r, lane, weight);
+            for (int r = 0; r < kWarpRows; ++r) {
+                float weight[8];
+                z.w.values(r, lane, weight);
 #pragma unroll
-            for (int t = 0; t < N; ++t) {
-                const float2 p = pair_of(z.x[S ? 0 : t].x), q = pair_of(z.x[S ? 0 : t].y), s = pair_of(z.x[S ? 0 : t].z),
-                             u = pair_of(z.x[S ? 0 : t].w);
-                const float xv[8] = {p.x, p.y, q.x, q.y, s.x, s.y, u.x, u.y};
-                float f           = sum[r][t];
+                for (int t = 0; t < N; ++t) {
+                    const float2 p = pair_of(z.x[t].x), q = pair_of(z.x[t].y),
+                                 s = pair_of(z.x[t].z), u = pair_of(z.x[t].w);
+                    const float xv[8] = {p.x, p.y, q.x, q.y, s.x, s.y, u.x, u.y};
+                    float f = sum[r][t];
 #pragma unroll
-                for (int k = 0; k < 8; ++k) { f = fmaf(weight[k], xv[k], f); }
-                sum[r][t] = f;
+                    for (int k = 0; k < 8; ++k) { f = fmaf(weight[k], xv[k], f); }
+                    sum[r][t] = f;
+                }
             }
         }
     };
@@ -492,6 +493,64 @@ __global__ void __launch_bounds__(256, M)
         project_rows<N, 4, S>(part, first, x, cols, n);
     } else {
         project_rows<N, 0, S>(part, first, x, cols, n);
+    }
+}
+
+// One row per warp, with the same eight-column lane assignment and FMA order as
+// project_rows. Unpack once for all tokens, including the three chunks of Q6/768.
+template <int N, int Mode, int FixedCols = 0>
+__device__ __forceinline__ void verify_row(const Projection& part, int row, int cols,
+                                          const uint4* input) {
+    if constexpr (FixedCols) { cols = FixedCols; }
+    const int lane = threadIdx.x & 31;
+    const auto* codes = static_cast<const unsigned char*>(part.weights.data) +
+                        std::int64_t(row) * (Mode == 3 ? cols / 4 * 3 : cols);
+    using Scale = std::conditional_t<Mode == 4, unsigned char, unsigned short>;
+    const auto* scales = static_cast<const Scale*>(part.weights.scales) +
+                         std::int64_t(row) * (cols / 32);
+    float sum[N]{};
+    for (int c = 0; c < cols / kChunk; ++c) {
+        Columns<Mode> w;
+        w.load(codes, scales, 0, cols, c, lane);
+        float weights[8];
+        w.values(0, lane, weights);
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            const uint4 v = input[t * (cols / 8) + 32 * c + lane];
+            const float2 a = pair_of(v.x), b = pair_of(v.y), d = pair_of(v.z), e = pair_of(v.w);
+            const float x[8] = {a.x, a.y, b.x, b.y, d.x, d.y, e.x, e.y};
+#pragma unroll
+            for (int k = 0; k < 8; ++k) { sum[t] = fmaf(weights[k], x[k], sum[t]); }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        const float y = warp_sum(sum[t]);
+        if (lane == 0) {
+            const auto at = std::int64_t(t) * part.rows + row;
+            if (part.fp32) { static_cast<float*>(part.out)[at] = y; }
+            else { static_cast<B*>(part.out)[at] = __float2bfloat16_rn(y); }
+        }
+    }
+}
+
+template <int N>
+__global__ void __launch_bounds__(kFastWarps * 32)
+    verify_kernel(Projection part, const B* x, int cols) {
+    extern __shared__ uint4 staged[];
+    for (int i = threadIdx.x; i < N * cols / 8; i += blockDim.x) {
+        staged[i] = reinterpret_cast<const uint4*>(x)[i];
+    }
+    __syncthreads();
+    const int row = blockIdx.x * kFastWarps + (threadIdx.x >> 5);
+    if (row >= part.rows) { return; }
+    if (part.weights.bits == 6) {
+        if (cols == 768) { verify_row<N, 3, 768>(part, row, cols, staged); }
+        else { verify_row<N, 3>(part, row, cols, staged); }
+    } else if (part.weights.bits == 8) {
+        verify_row<N, 2>(part, row, cols, staged);
+    } else {
+        verify_row<N, 4>(part, row, cols, staged);
     }
 }
 
@@ -556,6 +615,23 @@ void project(const Projection* list, int count, const B* x, int cols, int n, cud
     if (count < 1 || count > projection_parts || n < 1 || n > projection_tokens || cols % kChunk) {
         throw std::logic_error("Mistral 5 projections: invalid shape");
     }
+    // On sm_86 the smaller tile wins for latent projections at all three widths,
+    // and for two Q6 rows of input. Larger input tiles amortize staging over 32 rows.
+    const auto staged = std::size_t(n) * cols * sizeof(B);
+    const bool latent_rows = cols == 768 && (list->weights.bits == 6 ||
+                              list->weights.bits == 8 || list->weights.is_mxfp8());
+    if (count == 1 && n >= 2 && n <= 4 && staged <= kStagedBytes &&
+        (latent_rows || (n == 2 && list->weights.bits == 6 && cols <= 4096))) {
+        const int blocks = (list->rows + kFastWarps - 1) / kFastWarps;
+        const auto launch = [&](auto kernel) {
+            kernel<<<blocks, kFastWarps * 32, staged, stream>>>(*list, x, cols);
+        };
+        if (n == 2) { launch(verify_kernel<2>); }
+        else if (n == 3) { launch(verify_kernel<3>); }
+        else { launch(verify_kernel<4>); }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (n == 1 && count == 1 && cols == 768 && list[0].weights.bits == 6) {
         const int blocks = (list[0].rows + kFastWarps * 2 - 1) / (kFastWarps * 2);
         project_1_q6_768_kernel<<<blocks, kFastWarps * 32, 0, stream>>>(list[0], x);
@@ -585,22 +661,16 @@ __global__ void __launch_bounds__(256)
     rows_decode_kernel(const unsigned char* __restrict__ codes,
                        const unsigned short* __restrict__ scales, int cols,
                        B* __restrict__ out, std::int64_t count) {
-    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= count) { return; }
-    const std::int64_t block = i / 32;
-    const float scale        = __half2float(__ushort_as_half(scales[block]));
-    int code;
-    if constexpr (Bits == 8) {
-        code = int(static_cast<signed char>(codes[i]));
-    } else {
-        const auto* words =
-            reinterpret_cast<const unsigned long long*>(codes + block * 24);
-        const int e = int(i & 31), bit = 6 * e, at = bit >> 6, shift = bit & 63;
-        unsigned long long bits = words[at] >> shift;
-        if (shift > 58) { bits |= words[at + 1] << (64 - shift); }
-        code = int(unsigned(bits) & 63u) - 31;
-    }
-    out[i] = __float2bfloat16_rn(scale * float(code));
+    // Eight adjacent codes share one scale; each output vector is naturally aligned.
+    const auto i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i * 8 >= count) { return; }
+    const int lane = int(i & 31);
+    Columns<Bits == 8 ? 2 : 3> w;
+    w.load(codes, scales, 0, cols, int(i / 32), lane);
+    float v[8];
+    w.values(0, lane, v);
+    reinterpret_cast<uint4*>(out)[i] = {pack(v[0], v[1]), pack(v[2], v[3]),
+                                         pack(v[4], v[5]), pack(v[6], v[7])};
 }
 
 void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStream_t stream) {
@@ -610,7 +680,7 @@ void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStr
         const auto* scales = static_cast<const unsigned short*>(matrix.scales) +
                              std::int64_t(first) * (cols / 32);
         const std::int64_t count = std::int64_t(rows) * cols;
-        const auto grid          = static_cast<unsigned>((count + 255) / 256);
+        const auto grid          = static_cast<unsigned>((count / 8 + 255) / 256);
         if (matrix.bits == 8) {
             rows_decode_kernel<8><<<grid, 256, 0, stream>>>(codes, scales, cols, out, count);
         } else {

@@ -319,6 +319,52 @@ void decoded(int rows, int cols) {
            "decoded 12-bit rows differ from the BF16 words");
 }
 
+// Exact dyadic scales and inputs keep every partial sum representable in FP32.
+// Generate each integer first, independently of the kernels' packed-word readers.
+void mixed_rows(int cols, int bits) {
+    constexpr int rows = 37;
+    const int count = rows * cols;
+    Array<unsigned char> codes(count * bits / 8);
+    Array<unsigned short> scales(count / 32);
+    Array<B> words(count), input(4 * cols);
+    Array<float> output(4 * rows);
+    std::mt19937 gen(42);
+    for (int i = 0; i < count; ++i) {
+        const unsigned code = gen() & ((1u << bits) - 1);
+        const int value = bits == 6 ? int(code) - 31 : (code < 128 ? int(code) : int(code) - 256);
+        const int shift = (i / 32) % 4;
+        scales[i / 32] = (15 - shift) << 10;
+        for (int j = 0; j < bits; ++j) {
+            const int at = i * bits + j;
+            codes[at / 8] |= ((code >> j) & 1) << (at % 8);
+        }
+        words[i] = B(float(value) / (1 << shift));
+    }
+    for (auto& x : input.host) { x = B(float(int(gen() % 9) - 4) / 8); }
+    codes.upload();
+    scales.upload();
+    input.upload();
+    const Matrix m{codes.p(), false, count, scales.p(), bits};
+    k::decode(m, 0, 5, cols, words.p(), nullptr);
+    k::decode(m, 5, rows - 5, cols, words.p() + 5 * cols, nullptr);
+    const auto expected = words.host;
+    words.load();
+    expect(std::memcmp(expected.data(), words.host.data(), words.device.bytes) == 0,
+           "mixed rows differ from decoded values");
+    const k::Projection p{m, output.p(), rows, true};
+    for (int n : {2, 3, 4}) {
+        k::project(&p, 1, input.p(), cols, n, nullptr);
+        output.load();
+        for (int i = 0; i < n * rows; ++i) {
+            double dot = 0;
+            for (int j = 0; j < cols; ++j) {
+                dot += double(expected[(i % rows) * cols + j]) * double(input[(i / rows) * cols + j]);
+            }
+            expect(double(output[i]) == dot, "mixed verification projection differs from FP64");
+        }
+    }
+}
+
 // A few tokens' projections: matrices of several heights in one launch, every second one encoded
 // (`form` 1: in 12 bits, 2: as MXFP8 rows), whose sums are those of their BF16 words bit for bit.
 // With `tall` the third matrix has that many rows, for a grid of more blocks than the GPU has SMs.
@@ -350,6 +396,9 @@ void projections(int n, int cols, int form, int tall = 0) {
                          fp32 ? static_cast<void*>(wide_plain.p()) : plain.back()->p(), r, fp32});
     }
     k::project(list.data(), int(list.size()), x.p(), cols, n, nullptr);
+    if (form == 2 && n >= 2 && n <= 4) {
+        k::project(&list[2], 1, x.p(), cols, n, nullptr);
+    }
     k::project(words.data(), int(words.size()), x.p(), cols, n, nullptr);
     wide.load();
     wide_plain.load();
@@ -1158,6 +1207,10 @@ int main() {
         decoded(64, 12288);
         decoded8(1001, 3072);
         decoded8(64, 12288);
+        for (int bits : {6, 8}) {
+            mixed_rows(768, bits);
+            mixed_rows(3072, bits);
+        }
         rows_quantized(33, 3072);
         rows_quantized(64, 768);
         wide_products(1400, 3072, 9, true);
