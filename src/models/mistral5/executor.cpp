@@ -587,9 +587,9 @@ struct Executor::Impl {
         if (free <= fixed) { return chunk; }
         const std::uint64_t room = free - fixed, cache = options.expert_cache_bytes.value_or(room);
         if (cache >= all) { return chunk; }
-        // Cap bank-backed spans at 4 chunks (8,192 tokens): 64K prefill stays ~2.76k tok/s
-        // while returning 288 MiB of residual buffer permanently to the expert cache.
-        for (std::uint32_t chunks = 4; chunks >= 2; chunks /= 2) {
+        // Five 2048-row chunks let prompts just past 16K cross the banks twice.
+        // The extra residuals cost 72 MiB, versus 288 MiB for eight chunks.
+        for (const std::uint32_t chunks : {5U, 4U, 2U}) {
             const std::uint32_t tokens = std::min(options.max_context, chunks * chunk);
             if (tokens <= chunk) { continue; }
             const std::uint64_t extra  = std::uint64_t(tokens - chunk) * span_row;

@@ -36,11 +36,11 @@ experts a decode step misses in the cache while CPU threads compute the others f
 copy, bit for bit as the GPU would. The cache starts with the experts that a recorded
 [routing profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then follows the request's own routes. `--expert-dma-share auto` (the default) splits them by measured
 CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads.
-`--expert-cache-adaptive`, for one sequence without MTP, backs the KV rows in 32,768-token
-steps inside their full `--max-context` reservation and lends the unused suffix to the expert
-cache; a longer prompt or restored image takes that backing back before it runs. Pipeline
+With offloaded experts, automatic cache sizing and CUDA virtual memory, the executor
+reserves the full `--max-context` range and maps the pages needed through the current
+256-position tile. The expert cache lends memory back as sequences grow, including with MTP. Pipeline
 stages are unavailable for this model.
-A long prompt then runs layer by layer. Up to 16,384 tokens pass one layer in chunks of 2048
+A long prompt then runs layer by layer. Up to 10,240 tokens pass one layer in chunks of 2048
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
 their own while the previous layer's chunks compute. The start log names the span. Free memory bounds it, because the span's residual
 streams take 36 KB a token.
@@ -273,8 +273,12 @@ before, so either file gives the same answers. In a prompt that runs layer by la
 matrices are decoded once for the whole span; with the experts on the GPU, 12-bit matrices make a
 long prompt run in such spans too, of up to 65,536 tokens in chunks of 8192, so that each expert
 multiplies four times the rows a launch that chunks of 2048 give it. Host and disk experts keep
-chunks of 2048, whose routes size the transfer buffers.
-A prompt chunk groups its tokens by expert. From sm_80 on, the tensor cores multiply up to 96 of
+chunks of 2048, whose routes size the transfer buffers. With mixed dense weights,
+eight codes share a scale load when decoding a wide matrix. For two to four tokens,
+inputs up to 48 KiB are staged in shared memory. Single 768-column Q6, Q8 and MXFP8
+projections and two-token Q6 projections up to 4096 columns use one row per warp
+and the same lane reductions as the wider verification kernel.
+A prompt chunk groups its tokens by expert. From sm_80 on, the tensor cores multiply up to 64 of
 them by the MXFP4 blocks, decoded to BF16 without rounding. On Volta the GGUF families' FP16 kernel
 multiplies them: every E2M1 value times its block's scale is an FP16 value, and each token's input
 is an FP16 plane times a power of two. The recurrence runs in spans of 64 tokens as one affine
