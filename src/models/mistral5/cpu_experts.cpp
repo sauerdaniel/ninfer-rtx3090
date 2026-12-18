@@ -110,11 +110,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     const std::uint32_t threads = work.pool ? work.pool->threads() : 1;
     const auto phase            = [&](bool up) {
         const int k = up ? latent : width, n = up ? width : latent;
-        std::vector<RowPart> parts;
-        for (const Group& g : groups_) { parts.push_back({n, ExpertSplit::cpu_work(1.0, g.size)}); }
-        const auto tasks = row_tasks(parts, threads, kRowQuantum);
-        run(work.pool, tasks.size(), [&](std::size_t index) {
-            const RowTask& task = tasks[index];
+        const auto execute = [&](RowTask task) {
             const Group& g      = groups_[task.part];
             CpuRowsCall call;
             call.weights  = up ? g.up : g.down;
@@ -137,7 +133,23 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
                     to[r] = std::uint16_t(std::bit_cast<std::uint32_t>(call.out[c][r]) >> 16);
                 }
             }
-        });
+        };
+        // For a decode every part has one column and identical cost. Partition equal parts
+        // directly instead of allocating two vectors and fitting their costs twice a layer.
+        if (pairs == selected && !groups_.empty()) {
+            const auto count = std::uint32_t(groups_.size());
+            const int units = n / kRowQuantum;
+            const int cuts = std::clamp(int((3 * threads + count / 2) / count), 1, units);
+            return run(work.pool, count * cuts, [&](std::size_t index) {
+                const int i = int(index) % cuts;
+                execute({std::uint32_t(index / cuts), (units * i / cuts) * kRowQuantum,
+                         (units * (i + 1) / cuts) * kRowQuantum});
+            });
+        }
+        std::vector<RowPart> parts;
+        for (const Group& g : groups_) { parts.push_back({n, ExpertSplit::cpu_work(1.0, g.size)}); }
+        const auto tasks = row_tasks(parts, threads, kRowQuantum);
+        run(work.pool, tasks.size(), [&](std::size_t index) { execute(tasks[index]); });
     };
     phase(true);
     phase(false);

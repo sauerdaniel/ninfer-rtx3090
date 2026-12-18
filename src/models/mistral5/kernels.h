@@ -64,7 +64,8 @@ std::size_t expert_workspace_bytes(int n);
 // IDs number. A pair whose ID is -1 leaves its product row alone.
 // The products of a call of fewer than grouped_pairs pairs.
 void narrow_experts(const Layer& layer, const void* const* table, int count, const int* ids,
-                    const B* input, B* intermediate, B* products, int n, cudaStream_t stream);
+                    const B* input, B* intermediate, B* products, int n, cudaStream_t stream,
+                    bool sparse = false);
 // The products of a call, narrow or grouped by its pairs.
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,

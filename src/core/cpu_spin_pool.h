@@ -154,11 +154,15 @@ public:
         // A claim runs a job only when the run size names the ticket's generation.
         job_.size.store(generation << 32 | count, std::memory_order_release);
         ticket_.store(generation << 32, std::memory_order_release);
-        {
+        // spin(true) already woke sleepers. Spinning workers acquire the posted generation
+        // directly; only a sleeping pool needs the condition-variable handshake.
+        if (wake_line_.spinning.load(std::memory_order_acquire)) {
+            wake_line_.posted.store(generation, std::memory_order_release);
+        } else {
             std::lock_guard lock(mutex_);
             wake_line_.posted.store(generation, std::memory_order_release);
+            wake_.notify_all();
         }
-        wake_.notify_all();
         // The jobs reference the caller's frame: a failing side still waits for them.
         std::exception_ptr side_failure;
         try {

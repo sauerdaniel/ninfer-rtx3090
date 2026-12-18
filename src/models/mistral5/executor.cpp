@@ -802,7 +802,7 @@ struct Executor::Impl {
                                     on);
             from.await(on);
             kernels::narrow_experts(l, table, count, c.missing_ids, x, intermediate, products, n,
-                                    on);
+                                    on, true);
         } else {
             from.await(on);
             kernels::expert_products(l, table, count, ids, x, intermediate, products, workspace,

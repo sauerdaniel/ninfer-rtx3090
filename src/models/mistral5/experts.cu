@@ -320,16 +320,16 @@ __global__ void __launch_bounds__(128)
     }
 }
 
-// A few pairs, those with an expert (an ID of -1: another stage's pair): block (row tile, pair), 32
+// A few pairs, those with an expert (an ID of -1: another stage's pair): block (row tile, pair),
 // rows of one expert against one input. Thread (row, quarter) holds eight of the row's 32 columns
 // modulo 32 as FP32 sums of their own, which end in one fixed tree; it loads the codes of kAhead
 // blocks at a time. The CPU's rows (cpu_rows.h) are these bit for bit: every weight is exact, and
 // each sum one fused operation a column.
-template <int K, int N, bool Up>
+template <int K, int N, bool Up, int Tile = 32>
 __global__ void __launch_bounds__(128)
     narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
                   const B* __restrict__ x, B* __restrict__ y) {
-    constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = 8, kTile = 32;
+    constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = 8, kTile = Tile;
     static_assert(kSteps % kAhead == 0 && N % kTile == 0);
     __shared__ __align__(16) float xs[K];
     const int tid = threadIdx.x, pair = blockIdx.y, e = ids[pair];
@@ -340,7 +340,7 @@ __global__ void __launch_bounds__(128)
     const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                           : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
     w += row * kStride;
-    for (int i = tid; i < K / 4; i += 128) {
+    for (int i = tid; i < K / 4; i += kTile * 4) {
         const uint2 bits = from[i];
         const float2 a = pair_of(bits.x), b = pair_of(bits.y);
         reinterpret_cast<float4*>(xs)[i] = {a.x, a.y, b.x, b.y};
@@ -474,11 +474,19 @@ void gather_rows(const B* rows, B* products, const int* ids, int first, int last
 }
 
 void narrow_experts(const Layer& l, const void* const* table, int count, const int* ids,
-                    const B* input, B* intermediate, B* products, int n, cudaStream_t stream) {
+                    const B* input, B* intermediate, B* products, int n, cudaStream_t stream,
+                    bool sparse_stage) {
     narrow_kernel<latent, width, true>
         <<<dim3(width / 32, n * selected), 128, 0, stream>>>(l.w1, table, count, ids, input, intermediate);
-    narrow_kernel<width, latent, false><<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
-        l.w2, table, count, ids, intermediate, products);
+    // The sparse missing-expert stage has only a few live pairs: spread its 768-row down
+    // projection across more SMs. The resident stage keeps the wider tile.
+    if (n == 1 && sparse_stage) {
+        narrow_kernel<width, latent, false, 16><<<dim3(latent / 16, selected), 64, 0, stream>>>(
+            l.w2, table, count, ids, intermediate, products);
+    } else {
+        narrow_kernel<width, latent, false><<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
+            l.w2, table, count, ids, intermediate, products);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -108,27 +108,26 @@ struct Columns<2> : RowColumns<8> {
 
 template <>
 struct Columns<3> : RowColumns<6> {
-    unsigned long long word[3][kWarpRows];
+    uint2 word[kWarpRows];
 
     __device__ __forceinline__ void load(const unsigned char* at, const unsigned short* scales,
                                          int r, int cols, int c, int lane) {
-        const auto* p = reinterpret_cast<const unsigned long long*>(
-            at + std::int64_t(r) * (cols / 32) * 24 + (8 * c + lane / 4) * 24);
-#pragma unroll
-        for (int k = 0; k < 3; ++k) { word[k][r] = p[k]; }
+        // Eight codes occupy six bytes. The aligned words enclosing them start at byte
+        // 0, 4, 12 or 16 within a block. Neither load crosses the end of that block.
+        const auto* p = reinterpret_cast<const unsigned*>(at) +
+                        std::int64_t(r) * (cols / 32) * 6 + 48 * c + (3 * lane) / 2;
+        word[r] = make_uint2(p[0], p[1]);
         load_scales(scales, r, cols, c, lane);
     }
 
     __device__ __forceinline__ void values(int r, int lane, float (&out)[8]) const {
-        const int first = (lane & 3) * 8;
+        const unsigned a = word[r].x, b = word[r].y;
+        const unsigned lo = __funnelshift_r(a, b, (lane & 1) * 16);
+        const unsigned hi = (lane & 1) ? b >> 8 : __funnelshift_r(a, b, 24);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int e = first + k, bit = 6 * e, at = bit >> 6, shift = bit & 63;
-            const unsigned long long low  = word[at][r];
-            const unsigned long long high = word[at == 0 ? 1 : 2][r];
-            const unsigned long long bits =
-                shift <= 58 ? low >> shift : (low >> shift) | (high << (64 - shift));
-            out[k] = float(int(unsigned(bits) & 63u) - 31) * scale[r];
+        for (int k = 0; k < 4; ++k) {
+            out[k] = float(int((lo >> (6 * k)) & 63u) - 31) * scale[r];
+            out[4 + k] = float(int((hi >> (6 * k)) & 63u) - 31) * scale[r];
         }
     }
 };
@@ -214,7 +213,7 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
 
 // Block b: 32 rows of one matrix.
 template <int N>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, N == 1 ? 2 : 1)
     project_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
     int tile = blockIdx.x, which = 0;
     while (tile >= (parts.at[which].rows + kRows - 1) / kRows) {
