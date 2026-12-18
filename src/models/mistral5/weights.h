@@ -20,10 +20,14 @@ struct Matrix {
     Weight data{};
     bool coded          = false;
     std::int64_t values = 0; // rows times columns
-    const void* scales  = nullptr; // --dense-bits: [rows][cols / 32] FP16 block scales
-    int bits            = 0;       // --dense-bits: the codes' width, 8 or 6; 0: stored form
+    // --dense-bits (bits == 6 || bits == 8): [rows][cols / 32] FP16 block scales.
+    // MXFP8 (bits == 0 && scales != nullptr): [rows][cols / 32] UE8M0 block exponents.
+    const void* scales  = nullptr;
+    int bits            = 0;
 
     explicit operator bool() const { return data; }
+    bool is_mxfp8() const { return bits == 0 && scales != nullptr; }
+    bool encoded() const { return coded || bits != 0 || scales != nullptr; }
 };
 
 struct Connection {

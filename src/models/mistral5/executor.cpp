@@ -312,7 +312,7 @@ struct Executor::Impl {
         span_tokens = plan_span();
         if (m.coded) {
             const std::int64_t band =
-                (m.head.coded || m.head.bits) ? std::int64_t(kHeadRows) * hidden : 0;
+                m.head.encoded() ? std::int64_t(kHeadRows) * hidden : 0;
             const std::int64_t span = span_tokens > n ? layer_values() : 0;
             reserve(words, std::max({m.coded_values, band, span}) * sizeof(B));
         }
@@ -562,6 +562,9 @@ struct Executor::Impl {
         models::WeightSpans spans;
         for (const Rows& m : matrices) {
             spans.add(m.weights.data, kernels::matrix_bytes(m.weights, m.rows, m.cols));
+            if (m.weights.is_mxfp8()) {
+                spans.add(m.weights.scales, std::int64_t(m.rows) * m.cols / 32);
+            }
         }
         ahead->launch(spans, stream);
     }
@@ -607,7 +610,7 @@ struct Executor::Impl {
             for (const Matrix* w : {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate, &l.idx_q,
                                     &l.idx_k, &l.idx_w, &l.up, &l.down, &l.router, &l.compress,
                                     &l.expand}) {
-                sum += w->coded || w->bits ? w->values : 0;
+                sum += w->encoded() ? w->values : 0;
             }
             most = std::max(most, sum);
         }
@@ -664,7 +667,7 @@ struct Executor::Impl {
         for (int first = 0; first < rows; first += band) {
             const int count = std::min(band, rows - first);
             Weight weights  = static_cast<const B*>(w.data) + std::int64_t(first) * cols;
-            if (w.coded || w.bits) { weights = words_of(w, first, count, cols); }
+            if (w.encoded()) { weights = words_of(w, first, count, cols); }
             wide_linear(weights, x,
                         static_cast<std::byte*>(out) + first * (fp32 ? sizeof(float) : sizeof(B)),
                         rows, count, cols, n, fp32);

@@ -174,7 +174,9 @@ inline constexpr std::int64_t rows_bytes(int bits, std::int64_t rows, int cols) 
 // one, for the products of a wide call.
 inline constexpr std::int64_t matrix_bytes(const Matrix& m, std::int64_t rows, int cols) {
     if (m.bits) { return rows_bytes(m.bits, rows, cols); }
-    return m.coded ? rows * (cols / 256) * 400 : rows * cols * std::int64_t(sizeof(B));
+    return m.coded    ? rows * (cols / 256) * 400
+           : m.scales ? rows * cols
+                      : rows * cols * std::int64_t(sizeof(B));
 }
 
 // Rows [first, first + rows) of a coded or --dense-bits matrix as BF16 words.

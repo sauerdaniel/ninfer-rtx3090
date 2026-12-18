@@ -4,6 +4,7 @@
 
 #include "core/device_launch.h"
 #include "ops/hyper_connection/coded_bf16.cuh"
+#include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -58,6 +59,7 @@ __device__ __forceinline__ float q6_eval16(const unsigned* w, const unsigned sho
 
 // Fast 1-token row dot: 1 warp per row, 4 warps per block, streaming weight loads.
 // Contiguous 3-word Q6 loads avoid cross-lane shuffle overlap; Q8 uses uint4 for cols % 512 == 0.
+template <bool Mxfp8>
 __global__ void __launch_bounds__(kFastWarps * 32)
     project_1_fast_kernel(Parts parts, const B* __restrict__ x, int cols) {
     int tile = blockIdx.x, which = 0;
@@ -152,6 +154,28 @@ __global__ void __launch_bounds__(kFastWarps * 32)
             sum = fmaf(wb.x, xb.x, sum); sum = fmaf(wb.y, xb.y, sum);
             sum = fmaf(wc.x, xc.x, sum); sum = fmaf(wc.y, xc.y, sum);
             sum = fmaf(we.x, xe.x, sum); sum = fmaf(we.y, xe.y, sum);
+        }
+    } else if (Mxfp8 && part.weights.scales) {
+        const int chunks  = cols / kChunk;
+        const auto* w     = static_cast<const unsigned char*>(part.weights.data) +
+                            std::int64_t(row) * cols;
+        const auto* sc    = static_cast<const unsigned char*>(part.weights.scales) +
+                            std::int64_t(row) * (cols / 32);
+        const auto* v     = reinterpret_cast<const uint4*>(x) + lane;
+        for (int c = 0; c < chunks; ++c) {
+            const uint2 codes = __ldcs(reinterpret_cast<const uint2*>(w + kChunk * c + 8 * lane));
+            const unsigned e  = __ldcs(&sc[kChunk / 32 * c + lane / 4]);
+            const float s     = __uint_as_float((e + 8u) << 23);
+            const uint4 xv    = __ldg(&v[32 * c]);
+            const float2 xa = pair_of(xv.x), xb = pair_of(xv.y), xc = pair_of(xv.z), xe = pair_of(xv.w);
+            const float2 wa = __half22float2(ops::kv_cache_fp8_code2_to_half2_x2m8(codes.x));
+            const float2 wb = __half22float2(ops::kv_cache_fp8_code2_to_half2_x2m8(codes.x >> 16));
+            const float2 wc = __half22float2(ops::kv_cache_fp8_code2_to_half2_x2m8(codes.y));
+            const float2 we = __half22float2(ops::kv_cache_fp8_code2_to_half2_x2m8(codes.y >> 16));
+            sum = fmaf(wa.x * s, xa.x, sum); sum = fmaf(wa.y * s, xa.y, sum);
+            sum = fmaf(wb.x * s, xb.x, sum); sum = fmaf(wb.y * s, xb.y, sum);
+            sum = fmaf(wc.x * s, xc.x, sum); sum = fmaf(wc.y * s, xc.y, sum);
+            sum = fmaf(we.x * s, xe.x, sum); sum = fmaf(we.y * s, xe.y, sum);
         }
     } else {
         const auto* w = reinterpret_cast<const uint4*>(
@@ -297,19 +321,55 @@ struct Columns<3> : RowColumns<6> {
     }
 };
 
+template <>
+struct Columns<4> {
+    uint2 codes[kWarpRows];
+    unsigned scale[kWarpRows];
+
+    __device__ __forceinline__ void load(const unsigned char* at, const void* scales, int r,
+                                         int cols, int c, int lane) {
+        codes[r] = *reinterpret_cast<const uint2*>(at + std::int64_t(r) * cols + kChunk * c +
+                                                   8 * lane);
+        scale[r] = static_cast<const unsigned char*>(scales)[std::int64_t(r) * (cols / 32) +
+                                                             kChunk / 32 * c + lane / 4];
+    }
+
+    __device__ __forceinline__ void values(int r, int, float (&out)[8]) const {
+        const float s = __uint_as_float((scale[r] + 8u) << 23);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned word = j < 2 ? codes[r].x : codes[r].y;
+            const float2 x =
+                __half22float2(ops::kv_cache_fp8_code2_to_half2_x2m8(word >> 16 * (j & 1)));
+            out[2 * j]     = x.x * s;
+            out[2 * j + 1] = x.y * s;
+        }
+    }
+};
+
 template <int N, int Mode>
 __device__ __forceinline__ void project_rows(const Projection& part, int first,
                                              const B* __restrict__ x, int cols, int n) {
     const int lane = threadIdx.x & 31, chunks = cols / kChunk;
-    const std::int64_t row_bytes = Mode == 1   ? chunks * ops::detail::kCodedBytes<kChunk>
-                                   : Mode == 2 ? std::int64_t(cols)
-                                   : Mode == 3 ? std::int64_t(cols / 32) * 24
-                                               : std::int64_t(cols) * 2;
+    const std::int64_t row_bytes = Mode == 1                ? chunks * ops::detail::kCodedBytes<kChunk>
+                                   : Mode == 2 || Mode == 4 ? std::int64_t(cols)
+                                   : Mode == 3              ? std::int64_t(cols / 32) * 24
+                                                            : std::int64_t(cols) * 2;
     const auto* w = static_cast<const unsigned char*>(part.weights.data) + first * row_bytes;
-    const auto* scales =
-        part.weights.scales
-            ? static_cast<const unsigned short*>(part.weights.scales) + std::int64_t(first) * (cols / 32)
-            : nullptr;
+    const auto* scales = [&] {
+        if constexpr (Mode == 4) {
+            return part.weights.scales
+                       ? static_cast<const void*>(
+                             static_cast<const unsigned char*>(part.weights.scales) +
+                             std::int64_t(first) * (cols / 32))
+                       : nullptr;
+        } else {
+            return part.weights.scales
+                       ? static_cast<const unsigned short*>(part.weights.scales) +
+                             std::int64_t(first) * (cols / 32)
+                       : nullptr;
+        }
+    }();
     const auto* v = reinterpret_cast<const uint4*>(x) + lane;
     struct Chunk {
         Columns<Mode> w;
@@ -372,7 +432,7 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
     }
 }
 
-template <int N>
+template <int N, bool Mxfp8>
 __global__ void __launch_bounds__(256, N == 1 ? 2 : 1)
     project_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
     int tile = blockIdx.x, which = 0;
@@ -387,9 +447,43 @@ __global__ void __launch_bounds__(256, N == 1 ? 2 : 1)
         project_rows<N, 3>(part, first, x, cols, n);
     } else if (part.weights.coded) {
         project_rows<N, 1>(part, first, x, cols, n);
+    } else if (Mxfp8 && part.weights.scales) {
+        project_rows<N, 4>(part, first, x, cols, n);
     } else {
         project_rows<N, 0>(part, first, x, cols, n);
     }
+}
+
+template <bool Mxfp8>
+void launch_projection(const Parts& parts, int blocks, bool coded, const B* x, int cols, int n,
+                       cudaStream_t stream) {
+    if (n == 1) {
+        project_1_fast_kernel<Mxfp8><<<blocks, kFastWarps * 32, 0, stream>>>(parts, x, cols);
+    } else if (n == 2 && !coded) {
+        project_kernel<2, Mxfp8><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+    } else if (n <= 4) {
+        project_kernel<4, Mxfp8><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+    } else {
+        project_kernel<8, Mxfp8><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+    }
+}
+
+// MXFP8 values as BF16 words, eight a thread (exact: the converter stores no value outside BF16's).
+__global__ void __launch_bounds__(256)
+    mxfp8_words(const unsigned char* __restrict__ codes, const unsigned char* __restrict__ scales,
+                std::int64_t eights, B* __restrict__ out) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= eights) { return; }
+    const uint2 c  = reinterpret_cast<const uint2*>(codes)[i];
+    const float s  = __uint_as_float((unsigned(scales[i / 4]) + 8u) << 23);
+    unsigned w[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 x = __half22float2(
+            ops::kv_cache_fp8_code2_to_half2_x2m8((j < 2 ? c.x : c.y) >> 16 * (j & 1)));
+        w[j] = pack(x.x * s, x.y * s);
+    }
+    reinterpret_cast<uint4*>(out)[i] = {w[0], w[1], w[2], w[3]};
 }
 
 } // namespace
@@ -407,20 +501,17 @@ void project(const Projection* list, int count, const B* x, int cols, int n, cud
     Parts parts;
     parts.count = count;
     int blocks  = 0;
-    bool coded  = false;
+    bool coded  = false, mxfp8 = false;
     for (int i = 0; i < count; ++i) {
         parts.at[i] = list[i];
         blocks += (list[i].rows + (n == 1 ? kFastWarps : kRows) - 1) / (n == 1 ? kFastWarps : kRows);
         coded |= list[i].weights.coded;
+        mxfp8 |= list[i].weights.is_mxfp8();
     }
-    if (n == 1) {
-        project_1_fast_kernel<<<blocks, kFastWarps * 32, 0, stream>>>(parts, x, cols);
-    } else if (n == 2 && !coded) {
-        project_kernel<2><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
-    } else if (n <= 4) {
-        project_kernel<4><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+    if (mxfp8) {
+        launch_projection<true>(parts, blocks, coded, x, cols, n, stream);
     } else {
-        project_kernel<8><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+        launch_projection<false>(parts, blocks, coded, x, cols, n, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -464,9 +555,19 @@ void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStr
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    ops::detail::launch_coded_decode(
-        kChunk, static_cast<const unsigned char*>(matrix.data) + matrix_bytes(matrix, first, cols),
-        std::int64_t(rows) * cols, out, stream);
+    const auto* codes =
+        static_cast<const unsigned char*>(matrix.data) + matrix_bytes(matrix, first, cols);
+    const std::int64_t values = std::int64_t(rows) * cols;
+    if (matrix.coded) {
+        ops::detail::launch_coded_decode(kChunk, codes, values, out, stream);
+        return;
+    }
+    if (!matrix.is_mxfp8() || cols % 32) { throw std::logic_error("Mistral 5: no encoded matrix"); }
+    const auto eights = values / 8;
+    mxfp8_words<<<unsigned((eights + 255) / 256), 256, 0, stream>>>(
+        codes, static_cast<const unsigned char*>(matrix.scales) + std::int64_t(first) * cols / 32,
+        eights, out);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 __global__ void __launch_bounds__(256)

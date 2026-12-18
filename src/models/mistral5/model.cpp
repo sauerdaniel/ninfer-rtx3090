@@ -7,6 +7,7 @@
 #include "models/qwen3_5/frontend/tokenizer.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <string_view>
@@ -68,6 +69,41 @@ void decode_c12_block(const std::byte* block, std::uint16_t* out) {
         const int index       = int(record & 511U);
         if (index < 256) {
             out[index] = static_cast<std::uint16_t>((out[index] & 0x80ffU) | ((record >> 9) << 8));
+        }
+    }
+}
+
+// Decode a RowSplit QType::MXFP8 tensor (codes followed by UE8M0 scales at scale_offset) to its
+// exact BF16 words on the host, for --dense-bits requantization at load.
+void decode_mxfp8_rows(const std::byte* bytes, std::size_t scale_offset, std::int64_t rows,
+                       int cols, std::uint16_t* out) {
+    // Precompute E4M3 codes scaled by 2^-8 so multiplying by 2^(e - 127 + 8) stays normal even for e=0.
+    static const auto lut = [] {
+        std::array<float, 256> t{};
+        for (int c = 0; c < 256; ++c) {
+            const int E = (c >> 3) & 15, M = c & 7;
+            const float v = (E ? float(8 + M) * std::ldexp(1.0F, E - 18)
+                               : float(M) * std::ldexp(1.0F, -17)) *
+                            ((c & 0x80) ? -1.0F : 1.0F);
+            t[std::size_t(c)] = v;
+        }
+        return t;
+    }();
+    const auto* codes        = reinterpret_cast<const unsigned char*>(bytes);
+    const auto* scales       = reinterpret_cast<const unsigned char*>(bytes + scale_offset);
+    const std::size_t groups = std::size_t(rows) * std::size_t(cols / 32);
+    for (std::size_t g = 0; g < groups; ++g) {
+        const std::uint32_t sbits = (std::uint32_t(scales[g]) + 8U) << 23;
+        float s;
+        std::memcpy(&s, &sbits, sizeof(s));
+        const unsigned char* gc = codes + g * 32;
+        std::uint16_t* go       = out + g * 32;
+        for (int j = 0; j < 32; ++j) {
+            const float f = lut[gc[j]] * s;
+            std::uint32_t bits;
+            std::memcpy(&bits, &f, sizeof(bits));
+            bits  = (bits + 0x7FFFU + ((bits >> 16) & 1U)) & 0xFFFF0000U;
+            go[j] = static_cast<std::uint16_t>(bits >> 16);
         }
     }
 }
@@ -175,6 +211,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     }
     front.public_token_count = vocab;
     std::vector<std::pair<Weight*, artifact::ObjectHandle>> pending;
+    std::vector<std::pair<Matrix*, artifact::ObjectHandle>> mxfp8;
     std::string component = "text/";
     // A Matrix takes BF16 words plain or in 12 bits each, a Weight the one format `type`.
     auto bind = [&](auto& slot, const std::string& name, artifact::Shape shape,
@@ -190,14 +227,22 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         const auto object = ref.binding.parts.front().object;
         Weight* data      = nullptr;
         if constexpr (matrix) {
-            const QType stored = reader.geometry(object).format;
-            slot.coded         = stored == QType::BF16_C12_G256;
-            slot.values        = std::int64_t(shape[0]) * shape[1];
-            if (!slot.coded && stored != QType::BF16) {
-                throw artifact::ArtifactError(name + " needs BF16 words, plain or in 12 bits each");
+            const auto& geometry = reader.geometry(object);
+            slot.coded           = geometry.format == QType::BF16_C12_G256;
+            slot.values          = std::int64_t(shape[0]) * shape[1];
+            if (geometry.format == QType::MXFP8) {
+                if (geometry.layout != QuantLayout::RowSplit || shape[1] % 256 ||
+                    geometry.padded_columns != shape[1] || where != artifact::Residency::Device) {
+                    throw artifact::ArtifactError(name + " needs MXFP8 rows of whole 256 columns");
+                }
+                mxfp8.emplace_back(&slot, object);
+            } else if (!slot.coded && geometry.format != QType::BF16) {
+                throw artifact::ArtifactError(
+                    name + " needs BF16 words, plain, in 12 bits each or as MXFP8 rows");
             }
-            out.coded |= slot.coded;
-            if (slot.coded && name != "output/weight") {
+            const bool encoded = slot.coded || geometry.format == QType::MXFP8;
+            out.coded |= encoded;
+            if (encoded && name != "output/weight") {
                 out.coded_values = std::max(out.coded_values, slot.values);
             }
             data = &slot.data;
@@ -249,8 +294,19 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             for (std::size_t block = 0; block < blocks; ++block) {
                 decode_c12_block(coded.data() + block * 400, words.data() + block * 256);
             }
+        } else if (stored == QType::MXFP8) {
+            const auto& geometry = reader.geometry(object);
+            if (geometry.layout != QuantLayout::RowSplit || cols % 256 != 0 ||
+                geometry.padded_columns != cols) {
+                throw artifact::ArtifactError(name + " needs MXFP8 rows of whole 256 columns");
+            }
+            const auto& tensor = reader.directory().tensor(object);
+            std::vector<std::byte> raw(tensor.bytes);
+            reader.read_into(tensor.offset, raw);
+            decode_mxfp8_rows(raw.data(), geometry.scale_offset, rows, int(cols), words.data());
         } else {
-            throw artifact::ArtifactError(name + " needs BF16 words, plain or in 12 bits each");
+            throw artifact::ArtifactError(
+                name + " needs BF16 words, plain, in 12 bits each or as MXFP8 rows");
         }
         std::vector<std::byte> packed(std::size_t(kernels::rows_bytes(bits, rows, int(cols))));
         quantize_rows_host(words.data(), rows, int(cols), bits, packed.data());
@@ -442,6 +498,13 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     out.backing = artifact::materialize(reader, std::move(plan), device, observer, nullptr,
                                         {.files_after_bytes = host_bytes});
     for (const auto& [slot, id] : pending) { *slot = out.backing.device_parent(id).data; }
+    for (const auto& [matrix, id] : mxfp8) {
+        const auto& parent = out.backing.device_parent(id);
+        if (parent.geometry.format != QType::MXFP8 || parent.geometry.layout != QuantLayout::RowSplit) {
+            throw artifact::ArtifactError("Mistral 5 MXFP8 rows changed their layout at load");
+        }
+        matrix->scales = parent.data + parent.geometry.scale_offset;
+    }
     if (host_embedding) {
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
     }
