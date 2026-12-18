@@ -2202,8 +2202,13 @@ struct ExpertDelivery::Impl {
         queued.clear();
         const auto rank_of = [&](std::int32_t s) {
             const auto& slot = slots[std::size_t(s)];
-            return std::pair{tier->count(std::size_t(slot.layer), slot.expert),
-                             layers[std::size_t(slot.layer)].total[std::size_t(slot.expert)]};
+            const auto li = std::size_t(slot.layer);
+            // A primed lock has no host duplicate. Keep it ahead of the pageable tier
+            // when a growing context takes back the extra slots.
+            const bool locked = options.lock_primed &&
+                                tier->state(li, slot.expert) == ExpertTier::State::Pending;
+            return std::tuple{locked, tier->count(li, slot.expert),
+                              layers[li].total[std::size_t(slot.expert)]};
         };
         for (std::size_t p = 0; p < pools.size(); ++p) {
             auto& pool     = pools[p];

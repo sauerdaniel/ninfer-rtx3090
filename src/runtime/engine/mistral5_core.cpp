@@ -87,13 +87,19 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     }
     const models::mistral5::KvForm form = kv_form(options.kv_cache);
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
-        hybrid.adaptive_cache || hybrid.route_bias ||
+        hybrid.route_bias ||
         hybrid.experts_per_token.value_or(selected) != selected ||
         options.expert_placement == ExpertPlacement::Hot) {
         throw std::invalid_argument(
             "Mistral 5 Nano runs all ten routed experts of a token, without "
-            "mapped misses, prefill buffers, an adaptive cache, a route "
+            "mapped misses, prefill buffers, a route "
             "bias or hot placement");
+    }
+    if (hybrid.adaptive_cache &&
+        (options.tensor_parallel || options.max_concurrency != 1 || mtp ||
+         options.expert_residency == ExpertResidency::Device || options.expert_cache_bytes)) {
+        throw std::invalid_argument("Mistral 5 adaptive cache requires a single sequence and GPU, "
+                                    "host or disk experts, automatic cache size and no MTP");
     }
     if (options.expert_residency == ExpertResidency::Device &&
         (hybrid.dma_share || hybrid.cpu_threads || !hybrid.record_profile.empty() ||
@@ -163,6 +169,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
     run.expert_cache_bytes = options.expert_cache_bytes;
     run.expert_lock        = hybrid.lock_cache;
+    run.adaptive_cache     = hybrid.adaptive_cache;
     run.expert_dma_share   = hybrid.dma_share;
     run.expert_cpu_threads = hybrid.cpu_threads;
     run.disk               = {hybrid.mirror, hybrid.direct};

@@ -226,7 +226,10 @@ Host or disk experts with a CPU share: `1..256` CPU threads including the caller
 
 **Default** off
 
-Qwen3.8-Flash-Next only: replace cold cached experts between calls; changes the CPU/GPU arithmetic partition.
+Qwen3.8-Flash-Next: replace cold cached experts between calls; changes the CPU/GPU arithmetic partition.
+Mistral 5 Nano: make the expert cache elastic and lend it the unused suffix of a single
+sequence's KV reservation, in 32,768-token steps; requires host or disk experts, automatic cache
+size, one GPU and sequence, and no MTP.
 
 #### `--expert-profile`
 

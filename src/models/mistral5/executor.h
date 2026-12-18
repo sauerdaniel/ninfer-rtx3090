@@ -16,6 +16,7 @@ struct Options {
     std::uint32_t image_cells{};
     std::optional<std::uint64_t> expert_cache_bytes;
     bool expert_lock{}; // ExpertDeliveryOptions::lock_primed
+    bool adaptive_cache{}; // lend unused KV backing to the expert cache
     std::optional<ExpertRouteCounts> profile;
     // The share of a narrow call's missing experts copied to the GPU while CPU threads compute the
     // rest (cpu_experts.h). Unset: each call splits its misses by measured CPU and bus speeds.

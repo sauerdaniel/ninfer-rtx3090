@@ -35,7 +35,10 @@ on the GPU. The GPU copies and runs part of the
 experts a decode step misses in the cache while CPU threads compute the others from the host
 copy, bit for bit as the GPU would. The cache starts with the experts that a recorded
 [routing profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then follows the request's own routes. `--expert-dma-share auto` (the default) splits them by measured
-CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads. Pipeline
+CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads.
+`--expert-cache-adaptive`, for one sequence without MTP, backs the KV rows in 32,768-token
+steps inside their full `--max-context` reservation and lends the unused suffix to the expert
+cache; a longer prompt or restored image takes that backing back before it runs. Pipeline
 stages are unavailable for this model.
 A long prompt then runs layer by layer. Up to 16,384 tokens pass one layer in chunks of 2048
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of

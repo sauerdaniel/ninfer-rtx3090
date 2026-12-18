@@ -5,6 +5,7 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
+#include "core/growable_region.h"
 #include "core/pinned_memory.h"
 #include "core/tensor_parallel.h"
 #include "core/tensor_split.h"
@@ -18,6 +19,7 @@
 #include <cublas_v2.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <string_view>
@@ -180,8 +182,50 @@ struct Executor::Impl {
         for (int i = 0; i < (state < 0 ? model.attention : state); ++i) { bytes += row_bytes(i); }
         return bytes;
     }
+    // A Mistral 5 KV image is layer-major, not paged. Graphs keep these base addresses;
+    // only the backing of each layer's unused suffix can change.
+    static constexpr std::uint32_t kKvStep = 32768;
+    GrowableRegion kv;
+    std::uint32_t backed = 0;
+    std::atomic<std::size_t> physical_kv{0};
+
     void* layer_cache(const Sequence& s, int state) const {
-        return static_cast<std::byte*>(s.kv.p) + position_bytes(state) * options.max_context;
+        auto* base = static_cast<std::byte*>(kv ? kv.data() : s.kv.p);
+        return base + position_bytes(state) * options.max_context;
+    }
+
+    void ensure_kv(std::uint32_t end) {
+        if (!kv || end <= backed) { return; }
+        const auto to = std::min(options.max_context, (end + kKvStep - 1) / kKvStep * kKvStep);
+        std::size_t need = 0;
+        for (int i = 0; i < model.attention; ++i) {
+            need += kv.unmapped_bytes(position_bytes(i) * options.max_context, to * row_bytes(i));
+        }
+        if (delivery && need) {
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            delivery->shrink_cache(need);
+        }
+        for (int i = 0; i < model.attention; ++i) {
+            if (!kv.map(position_bytes(i) * options.max_context, to * row_bytes(i))) {
+                throw DeviceMemoryExhausted("Mistral 5: cannot restore KV backing");
+            }
+        }
+        backed = to;
+        physical_kv.store(kv.mapped_bytes());
+    }
+
+    // Reset retires both the sequence and its device snapshot. Stored host images map
+    // their full range before a restore. Never release a prefix while it can be rewound.
+    void lend_kv() {
+        if (!kv || backed <= kKvStep) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        for (int i = 0; i < model.attention; ++i) {
+            kv.unmap(position_bytes(i) * options.max_context + kKvStep * row_bytes(i),
+                     (options.max_context - kKvStep) * row_bytes(i));
+        }
+        backed = kKvStep;
+        physical_kv.store(kv.mapped_bytes());
+        if (delivery) { delivery->grow_cache(); }
     }
 
     B* last_hidden(Sequence& s) const {
@@ -193,6 +237,10 @@ struct Executor::Impl {
         : model(m), device(context), options(std::move(opt)), stream(context.entry().stream),
           tensor_cores(device.entry().compute_capability() >= 80),
           fp16(!tensor_cores && kernels::fp16_products()), sequences(options.sequences) {
+        if (options.adaptive_cache &&
+            (options.sequences != 1 || options.expert_parallel || options.mtp_tokens)) {
+            throw std::invalid_argument("Mistral 5 adaptive cache: one sequence, no MTP or ranks");
+        }
         if (const std::size_t drafts = std::max(options.lookup_tokens, options.mtp_tokens)) {
             constexpr std::size_t kMost = std::size_t(1) << 30;
             trail_rows = drafts * recurrent_bytes() * options.sequences <= kMost ? drafts : 1;
@@ -200,10 +248,16 @@ struct Executor::Impl {
         }
         for (auto& s : sequences) {
             s.recurrence = DeviceBuffer(recurrent_bytes());
-            s.kv         = DeviceBuffer(position_bytes() * options.max_context);
+            const auto bytes = position_bytes() * options.max_context;
+            if (options.adaptive_cache) {
+                kv = GrowableRegion(bytes, {.device = device.entry().device});
+                ensure_kv(std::min(options.max_context, kKvStep));
+            } else {
+                s.kv = DeviceBuffer(bytes);
+            }
             s.checkpoint = DeviceBuffer(s.recurrence.bytes);
             if (trail_rows) { s.trail = DeviceBuffer(trail_rows * s.recurrence.bytes); }
-            memory.kv_bytes += s.recurrence.bytes + s.kv.bytes + s.checkpoint.bytes + s.trail.bytes;
+            memory.kv_bytes += s.recurrence.bytes + bytes + s.checkpoint.bytes + s.trail.bytes;
         }
         memory.kv_backed_bytes = memory.kv_bytes;
         const std::size_t n    = options.prefill_chunk;
@@ -299,6 +353,7 @@ struct Executor::Impl {
             transport.top_k         = selected;
             transport.cache_bytes   = options.expert_cache_bytes;
             transport.lock_primed   = options.expert_lock;
+            transport.elastic       = options.adaptive_cache;
             transport.disk          = options.disk;
             transport.device_waits  = options.cuda_graphs;
             const float dma_share   = options.expert_dma_share.value_or(0.F);
@@ -1140,6 +1195,7 @@ struct Executor::Impl {
             std::any_of(input.begin(), input.end(), [](int id) { return id < 0 || id >= vocab; })) {
             throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
         }
+        ensure_kv(seq.position + std::uint32_t(input.size()));
         CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
                                    cudaMemcpyHostToDevice, stream));
         std::array<int, kSpanChunks> at{};
@@ -1250,6 +1306,10 @@ std::uint32_t Executor::prompt_step() const { return impl_->span_tokens; }
 
 Memory Executor::memory() const {
     auto out = impl_->memory;
+    if (impl_->kv) {
+        out.kv_backed_bytes = out.kv_bytes - impl_->position_bytes() * options().max_context +
+                              impl_->physical_kv.load();
+    }
     if (impl_->delivery) { out.experts = impl_->delivery->memory(); }
     for (std::size_t r = 1; r < impl_->peers.size(); ++r) {
         const auto m = impl_->peers[r].delivery->memory();
@@ -1370,6 +1430,7 @@ double Executor::vision_seconds(std::uint32_t slot) const {
 
 void Executor::reset(std::uint32_t slot) {
     auto& s    = impl_->sequences.at(slot);
+    impl_->lend_kv();
     s.position = 0;
     s.items.clear();
     s.payloads.clear();
@@ -1505,6 +1566,7 @@ Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
 void Executor::load_image(std::uint32_t slot, const Snapshot& at, std::span<std::byte* const> pages,
                           std::size_t page_bytes) {
     auto& s = impl_->sequences.at(slot);
+    impl_->ensure_kv(at.position);
     impl_->image(s, at.position, false, pages, page_bytes, true);
     s.position = at.position;
 }
