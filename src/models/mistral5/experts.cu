@@ -353,9 +353,9 @@ __global__ void __launch_bounds__(128)
         for (int i = 0; i < kAhead; ++i) {
             const auto* block = w + (first + i) * kBlock;
             const auto at     = reinterpret_cast<std::uintptr_t>(block + 1 + 4 * quarter);
-            low[i]            = *reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3));
-            high[i]           = *reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3));
-            scale[i]          = *block;
+            low[i]            = __ldcs(reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3)));
+            high[i]           = __ldcs(reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3)));
+            scale[i]          = __ldcs(block);
         }
 #pragma unroll
         for (int i = 0; i < kAhead; ++i) {

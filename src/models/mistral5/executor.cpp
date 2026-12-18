@@ -184,7 +184,7 @@ struct Executor::Impl {
     }
     // A Mistral 5 KV image is layer-major, not paged. Graphs keep these base addresses;
     // only the backing of each layer's unused suffix can change.
-    static constexpr std::uint32_t kKvStep = 32768;
+    static constexpr std::uint32_t kKvStep = 256;
     GrowableRegion kv;
     std::uint32_t backed = 0;
     std::atomic<std::size_t> physical_kv{0};
@@ -356,6 +356,7 @@ struct Executor::Impl {
             transport.elastic       = options.adaptive_cache;
             transport.disk          = options.disk;
             transport.device_waits  = options.cuda_graphs;
+            transport.staging_bytes = 32ULL << 20;
             const float dma_share   = options.expert_dma_share.value_or(0.F);
             if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
                 throw std::invalid_argument(
@@ -505,7 +506,9 @@ struct Executor::Impl {
         if (free <= fixed) { return chunk; }
         const std::uint64_t room = free - fixed, cache = options.expert_cache_bytes.value_or(room);
         if (cache >= all) { return chunk; }
-        for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
+        // Cap bank-backed spans at 4 chunks (8,192 tokens): 64K prefill stays ~2.76k tok/s
+        // while returning 288 MiB of residual buffer permanently to the expert cache.
+        for (std::uint32_t chunks = 4; chunks >= 2; chunks /= 2) {
             const std::uint32_t tokens = std::min(options.max_context, chunks * chunk);
             if (tokens <= chunk) { continue; }
             const std::uint64_t extra  = std::uint64_t(tokens - chunk) * span_row;

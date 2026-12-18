@@ -13,6 +13,9 @@
 #include <cstdio>
 #include <type_traits>
 #include <utility>
+#if defined(__linux__)
+#include <malloc.h>
+#endif
 
 namespace {
 
@@ -422,7 +425,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             // Free memory already excludes the re-packed dense weights. The two prefill
             // banks can lend slots during decode, but are not permanent homes. Allow for
             // allocation rounding, and never subtract the short-context KV loan here.
-            constexpr std::uint64_t kFixed = 5344ULL << 20, kStateBytesPerToken = 5248;
+            constexpr std::uint64_t kFixed = 4960ULL << 20, kStateBytesPerToken = 5248;
             const std::uint64_t after = kFixed + kStateBytesPerToken * max_context +
                                         (mtp ? (64ULL << 20) + 1280ULL * max_context : 0);
             assumed = free > planned + after ? free - planned - after : 0;
@@ -449,6 +452,9 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             out.files.push_back(file.path ? path.parent_path() / *file.path : path);
         }
     }
+#if defined(__linux__)
+    ::malloc_trim(0);
+#endif
     return model;
 }
 

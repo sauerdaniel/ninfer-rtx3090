@@ -150,30 +150,64 @@ __global__ void activate_kernel(B* x, int count) {
 
 // Bias changes only the ranking. Break ties in favor of the smaller expert ID.
 __global__ void route_kernel(const float* logits, const float* bias, int* ids, float* weights) {
-    int t = blockIdx.x, i = threadIdx.x;
-    float p    = sigmoid(logits[t * experts + i]);
-    float rank = p + bias[i];
-    __shared__ int best[16];
-    __shared__ float prob[selected];
+    const int t = blockIdx.x, i = threadIdx.x, lane = i & 31, warp = i >> 5;
+    const float p = sigmoid(logits[t * experts + i]);
+    float rank    = p + bias[i];
+    __shared__ float wv[16][selected];
+    __shared__ float wp[16][selected];
+    __shared__ int wi[16][selected];
     for (int k = 0; k < selected; ++k) {
-        float top    = reduce<true>(rank);
-        unsigned tie = __ballot_sync(0xffffffff, rank == top);
-        if (!(i & 31)) { best[i / 32] = tie ? i + __ffs(tie) - 1 : experts; }
-        __syncthreads();
-        int id = i < 16 ? best[i] : experts;
-        for (int d = 8; d; d >>= 1) { id = min(id, __shfl_xor_sync(0xffffffff, id, d)); }
-        if (i == 0) { ids[t * selected + k] = id; }
-        __syncthreads();
-        if (i == ids[t * selected + k]) {
-            prob[k] = p;
-            rank    = -FLT_MAX;
+        float bv = rank;
+        int bi   = i;
+        for (int d = 16; d; d >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffff, bv, d);
+            const int oi   = __shfl_xor_sync(0xffffffff, bi, d);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
         }
+        const float bp = __shfl_sync(0xffffffff, p, bi & 31);
+        if (lane == 0) {
+            wv[warp][k] = bv;
+            wp[warp][k] = bp;
+            wi[warp][k] = bi;
+        }
+        if (i == bi) { rank = -FLT_MAX; }
     }
     __syncthreads();
-    if (i < selected) {
-        float sum = 0;
-        for (float v : prob) { sum += v; }
-        weights[t * selected + i] = prob[i] * (3.16f / fmaxf(sum, FLT_MIN));
+    if (warp == 0) {
+        int pos = 0;
+        float prob[selected];
+        for (int k = 0; k < selected; ++k) {
+            float bv = (lane < 16) ? wv[lane][pos] : -FLT_MAX;
+            float bp = (lane < 16) ? wp[lane][pos] : 0.f;
+            int bi   = (lane < 16) ? wi[lane][pos] : experts;
+            int bw   = lane;
+            for (int d = 8; d; d >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffff, bv, d);
+                const float op = __shfl_xor_sync(0xffffffff, bp, d);
+                const int oi   = __shfl_xor_sync(0xffffffff, bi, d);
+                const int ow   = __shfl_xor_sync(0xffffffff, bw, d);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bp = op;
+                    bi = oi;
+                    bw = ow;
+                }
+            }
+            if (lane == 0) {
+                ids[t * selected + k] = bi;
+                prob[k]               = bp;
+            }
+            if (lane == bw) { ++pos; }
+        }
+        if (lane == 0) {
+            float sum = 0.f;
+            for (int k = 0; k < selected; ++k) { sum += prob[k]; }
+            const float scale = 3.16f / fmaxf(sum, FLT_MIN);
+            for (int k = 0; k < selected; ++k) { weights[t * selected + k] = prob[k] * scale; }
+        }
     }
 }
 

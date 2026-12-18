@@ -1675,7 +1675,8 @@ struct ExpertDelivery::Impl {
     // missing ids without the CPU's pairs, its products and flag for the device.
     void compute_cpu(std::size_t li, const std::vector<std::int32_t>& cpu, std::uint32_t pairs,
                      const std::uint32_t* needed, ExpertDeliveryStats& delta,
-                     const std::function<void()>& issue) {
+                     const std::function<void()>& issue,
+                     const std::function<void()>& learn, bool timed) {
         auto* flag = static_cast<std::int32_t*>(host_flag->data());
         if (cpu.empty()) {
             issue();
@@ -1711,13 +1712,71 @@ struct ExpertDelivery::Impl {
                 }
             }
         }
-        issue();
         double read_us = 0;
-        if (!reads.empty()) {
+        std::uint64_t dma_disk_bytes = 0;
+        if (!direct && !reads.empty()) {
+            for (const auto& piece : pieces) {
+                if (!piece.pinned) { dma_disk_bytes += piece.bytes; }
+            }
+        }
+        if (!direct && !reads.empty() && dma_disk_bytes <= half_bytes) {
+            if (timed) { record(copies_begun, copies); }
+            for (const auto& piece : pieces) {
+                if (piece.pinned) {
+                    transfer(copies, piece.target, piece.pinned, piece.pinned_device, piece.bytes,
+                             cudaMemcpyHostToDevice);
+                    delta.copied_bytes += piece.bytes;
+                }
+            }
+            for (const auto& [target, bytes] : zeroes) { zero(copies, target, bytes); }
+            const bool have_dma = dma_disk_bytes != 0;
+            if (have_dma) {
+                CUDA_CHECK(ninfer::wait_for_event(copied[half]));
+                for (const auto& piece : pieces) {
+                    if (!piece.pinned) {
+                        stage(piece, delta, copies);
+                        delta.copied_bytes += piece.bytes;
+                    }
+                }
+            }
+            const std::size_t dma_count = batch_reads.size();
+            batch_reads.insert(batch_reads.end(), reads.begin(), reads.end());
             const auto reading = std::chrono::steady_clock::now();
-            read_now(reads);
-            read_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
-                                                                reading).count();
+            try {
+                read_now(batch_reads, [&](std::size_t i) {
+                    if (i < dma_count) {
+                        const auto& copy = batch_copies[i];
+                        transfer(copies, copy.target, copy.source, copy.bytes,
+                                 cudaMemcpyHostToDevice);
+                    }
+                });
+            } catch (...) {
+                if (have_dma) { record(copied[half], copies); }
+                throw;
+            }
+            read_us = std::chrono::duration<double, std::micro>(
+                          std::chrono::steady_clock::now() - reading).count();
+            if (have_dma) {
+                record(copied[half], copies);
+                batch_copies.clear();
+                staging_cursor = 0;
+                half = 1 - half;
+            }
+            batch_reads.clear();
+            direct_reads.clear();
+            pieces.clear();
+            zeroes.clear();
+            launch(copies);
+            if (timed) { record(copies_done, copies); }
+            learn();
+        } else {
+            issue();
+            if (!reads.empty()) {
+                const auto reading = std::chrono::steady_clock::now();
+                read_now(reads);
+                read_us = std::chrono::duration<double, std::micro>(
+                              std::chrono::steady_clock::now() - reading).count();
+            }
         }
         const auto* ids = static_cast<const std::int32_t*>(host_ids->data());
         ExpertCpuProducts::Work work;
@@ -1927,7 +1986,7 @@ struct ExpertDelivery::Impl {
              "serving, copies by the copy engine: reading the misses, issuing their copies, the "
              "CPU share");
         if (layer.cpu && host_flag) {
-            compute_cpu(li, cpu, request.width, needed, delta, issue);
+            compute_cpu(li, cpu, request.width, needed, delta, issue, learn, timed);
         } else {
             issue();
         }

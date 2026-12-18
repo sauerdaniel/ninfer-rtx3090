@@ -12,32 +12,209 @@
 namespace ninfer::models::mistral5::kernels {
 namespace {
 
-constexpr int kRows = 32, kWarpRows = 4, kChunk = 256; // a block's rows, a warp's, a load's columns
+constexpr int kRows = 32, kWarpRows = 4, kChunk = 256;
+constexpr int kFastWarps = 4; // 4 warps x 1 row/warp = 4 rows/block for N=1 decode
 
 struct Parts {
     Projection at[projection_parts];
     int count = 0;
 };
 
-// Eight columns of four rows, in the matrix's stored form: BF16 words (mode 0), their 12-bit
-// form (mode 1, ops/hyper_connection/coded_bf16.cuh), or load-requantized codes at 8 (mode 2)
-// or 6 (mode 3) bits with an FP16 scale a 32-value block.
+__device__ __forceinline__ float q6_eval16(const unsigned* w, const unsigned short* sc,
+                                           const B* __restrict__ x, int blocks32, int s, int l) {
+    const int b32      = s * 16 + (l >> 1);
+    const unsigned* rp = w + s * 96 + l * 3;
+    const unsigned p0 = __ldcs(&rp[0]), p1 = __ldcs(&rp[1]), p2 = __ldcs(&rp[2]);
+    const unsigned g0 = (p0 & 0x3fu) | ((p0 >> 6 & 0x3fu) << 8) |
+                        ((p0 >> 12 & 0x3fu) << 16) | ((p0 >> 18 & 0x3fu) << 24);
+    const unsigned t1 = __funnelshift_r(p0, p1, 24);
+    const unsigned g1 = (t1 & 0x3fu) | ((t1 >> 6 & 0x3fu) << 8) |
+                        ((t1 >> 12 & 0x3fu) << 16) | ((t1 >> 18 & 0x3fu) << 24);
+    const unsigned t2 = __funnelshift_r(p1, p2, 16);
+    const unsigned g2 = (t2 & 0x3fu) | ((t2 >> 6 & 0x3fu) << 8) |
+                        ((t2 >> 12 & 0x3fu) << 16) | ((t2 >> 18 & 0x3fu) << 24);
+    const unsigned t3 = p2 >> 8;
+    const unsigned g3 = (t3 & 0x3fu) | ((t3 >> 6 & 0x3fu) << 8) |
+                        ((t3 >> 12 & 0x3fu) << 16) | ((t3 >> 18 & 0x3fu) << 24);
+    const float ws  = __half2float(__ushort_as_half(__ldcs(&sc[b32])));
+    const uint4* vp = reinterpret_cast<const uint4*>(x) + s * 64 + l * 2;
+    const uint4 x0  = __ldg(&vp[0]);
+    const uint4 x1  = __ldg(&vp[1]);
+    const float2 a = pair_of(x0.x), b = pair_of(x0.y), c = pair_of(x0.z), d = pair_of(x0.w);
+    const float2 e = pair_of(x1.x), f = pair_of(x1.y), g = pair_of(x1.z), h = pair_of(x1.w);
+    const unsigned gs[4] = {g0, g1, g2, g3};
+    const float xf[16]   = {a.x,a.y,b.x,b.y,c.x,c.y,d.x,d.y,e.x,e.y,f.x,f.y,g.x,g.y,h.x,h.y};
+    float dot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        dot = fmaf(float(int((gs[i]) & 63u) - 31), xf[i * 4 + 0], dot);
+        dot = fmaf(float(int((gs[i] >> 8) & 63u) - 31), xf[i * 4 + 1], dot);
+        dot = fmaf(float(int((gs[i] >> 16) & 63u) - 31), xf[i * 4 + 2], dot);
+        dot = fmaf(float(int((gs[i] >> 24) & 63u) - 31), xf[i * 4 + 3], dot);
+    }
+    (void)blocks32;
+    return dot * ws;
+}
+
+// Fast 1-token row dot: 1 warp per row, 4 warps per block, streaming weight loads.
+// Contiguous 3-word Q6 loads avoid cross-lane shuffle overlap; Q8 uses uint4 for cols % 512 == 0.
+__global__ void __launch_bounds__(kFastWarps * 32)
+    project_1_fast_kernel(Parts parts, const B* __restrict__ x, int cols) {
+    int tile = blockIdx.x, which = 0;
+    while (tile >= (parts.at[which].rows + kFastWarps - 1) / kFastWarps) {
+        tile -= (parts.at[which++].rows + kFastWarps - 1) / kFastWarps;
+    }
+    const Projection& part = parts.at[which];
+    const int lane         = threadIdx.x & 31;
+    const int warp         = threadIdx.x >> 5;
+    const int row          = tile * kFastWarps + warp;
+    if (row >= part.rows) { return; }
+
+    float sum = 0.0f;
+    if (part.weights.bits == 8) {
+        const int blocks32 = cols / 32;
+        const auto* w      = static_cast<const unsigned char*>(part.weights.data) +
+                             std::int64_t(row) * cols;
+        const auto* sc     = static_cast<const unsigned short*>(part.weights.scales) +
+                             std::int64_t(row) * blocks32;
+        if (cols % 512 == 0) {
+            const int steps = cols / 512;
+            for (int s = 0; s < steps; ++s) {
+                const int b32   = s * 16 + (lane >> 1);
+                const uint4* vp = reinterpret_cast<const uint4*>(x) + s * 64 + lane * 2;
+                const uint4 x0  = __ldg(&vp[0]);
+                const uint4 x1  = __ldg(&vp[1]);
+                const uint4 wv  = __ldcs(reinterpret_cast<const uint4*>(w) + s * 32 + lane);
+                const float ws  = __half2float(__ushort_as_half(__ldcs(&sc[b32])));
+                const signed char* bs = reinterpret_cast<const signed char*>(&wv);
+                const float2 a = pair_of(x0.x), b = pair_of(x0.y), c = pair_of(x0.z), d = pair_of(x0.w);
+                const float2 e = pair_of(x1.x), f = pair_of(x1.y), g = pair_of(x1.z), h = pair_of(x1.w);
+                float dot = fmaf(float(bs[0]), a.x, 0.f);
+                dot = fmaf(float(bs[1]), a.y, dot); dot = fmaf(float(bs[2]), b.x, dot); dot = fmaf(float(bs[3]), b.y, dot);
+                dot = fmaf(float(bs[4]), c.x, dot); dot = fmaf(float(bs[5]), c.y, dot); dot = fmaf(float(bs[6]), d.x, dot);
+                dot = fmaf(float(bs[7]), d.y, dot); dot = fmaf(float(bs[8]), e.x, dot); dot = fmaf(float(bs[9]), e.y, dot);
+                dot = fmaf(float(bs[10]), f.x, dot); dot = fmaf(float(bs[11]), f.y, dot); dot = fmaf(float(bs[12]), g.x, dot);
+                dot = fmaf(float(bs[13]), g.y, dot); dot = fmaf(float(bs[14]), h.x, dot); dot = fmaf(float(bs[15]), h.y, dot);
+                sum = fmaf(dot, ws, sum);
+            }
+        } else {
+            const int steps = cols / 256;
+            for (int s = 0; s < steps; ++s) {
+                const int b32   = s * 8 + (lane >> 2);
+                const uint4 xv  = __ldg(reinterpret_cast<const uint4*>(x) + s * 32 + lane);
+                const uint2 wv  = __ldcs(reinterpret_cast<const uint2*>(w) + s * 32 + lane);
+                const float ws  = __half2float(__ushort_as_half(__ldcs(&sc[b32])));
+                const signed char* bs = reinterpret_cast<const signed char*>(&wv);
+                const float2 a = pair_of(xv.x), b = pair_of(xv.y), c = pair_of(xv.z), d = pair_of(xv.w);
+                float dot = fmaf(float(bs[0]), a.x, 0.f);
+                dot = fmaf(float(bs[1]), a.y, dot); dot = fmaf(float(bs[2]), b.x, dot); dot = fmaf(float(bs[3]), b.y, dot);
+                dot = fmaf(float(bs[4]), c.x, dot); dot = fmaf(float(bs[5]), c.y, dot); dot = fmaf(float(bs[6]), d.x, dot);
+                dot = fmaf(float(bs[7]), d.y, dot);
+                sum = fmaf(dot, ws, sum);
+            }
+        }
+    } else if (part.weights.bits == 6) {
+        const int blocks32 = cols / 32;
+        const unsigned* w  = reinterpret_cast<const unsigned*>(part.weights.data) +
+                             std::int64_t(row) * blocks32 * 6;
+        const auto* sc     = static_cast<const unsigned short*>(part.weights.scales) +
+                             std::int64_t(row) * blocks32;
+        const int full_steps = cols / 512;
+        for (int s = 0; s < full_steps; ++s) {
+            sum += q6_eval16(w, sc, x, blocks32, s, lane);
+        }
+        if ((cols & 511) && lane < 16) {
+            sum += q6_eval16(w, sc, x, blocks32, full_steps, lane);
+        }
+    } else if (part.weights.coded) {
+        const int chunks = cols / kChunk;
+        const auto* w    = static_cast<const unsigned char*>(part.weights.data) +
+                           std::int64_t(row) * chunks * ops::detail::kCodedBytes<kChunk>;
+        const auto* v    = reinterpret_cast<const uint4*>(x) + lane;
+        for (int c = 0; c < chunks; ++c) {
+            const auto* p        = w + c * ops::detail::kCodedBytes<kChunk>;
+            const uint2 low      = __ldcs(reinterpret_cast<const uint2*>(p + 8 * lane));
+            const unsigned codes = __ldcs(reinterpret_cast<const unsigned*>(p + kChunk + 4 * lane));
+            const uint4 tail     = __ldcs(reinterpret_cast<const uint4*>(p + kChunk / 2 * 3));
+            uint4 wd = ops::detail::coded_words(low.x, low.y, codes, ops::detail::coded_base4(tail));
+            for (int k = 0; k < ops::detail::coded_exceptions(tail); ++k) {
+                const unsigned record = ops::detail::coded_exception(tail, k);
+                const int index       = int(record & 511u) - 8 * lane;
+                if (index < 0 || index >= 8) { continue; }
+                unsigned& word  = index < 4 ? (index < 2 ? wd.x : wd.y) : (index < 6 ? wd.z : wd.w);
+                const int shift = index & 1 ? 24 : 8;
+                word            = (word & ~(0x7fu << shift)) | (record >> 9) << shift;
+            }
+            const uint4 xv = __ldg(&v[32 * c]);
+            const float2 wa = pair_of(wd.x), wb = pair_of(wd.y), wc = pair_of(wd.z), we = pair_of(wd.w);
+            const float2 xa = pair_of(xv.x), xb = pair_of(xv.y), xc = pair_of(xv.z), xe = pair_of(xv.w);
+            sum = fmaf(wa.x, xa.x, sum); sum = fmaf(wa.y, xa.y, sum);
+            sum = fmaf(wb.x, xb.x, sum); sum = fmaf(wb.y, xb.y, sum);
+            sum = fmaf(wc.x, xc.x, sum); sum = fmaf(wc.y, xc.y, sum);
+            sum = fmaf(we.x, xe.x, sum); sum = fmaf(we.y, xe.y, sum);
+        }
+    } else {
+        const auto* w = reinterpret_cast<const uint4*>(
+            static_cast<const unsigned char*>(part.weights.data) + std::int64_t(row) * cols * 2);
+        const auto* v = reinterpret_cast<const uint4*>(x);
+        const int steps = cols / 8;
+        for (int i = lane; i < steps; i += 32) {
+            const uint4 wd = __ldcs(&w[i]);
+            const uint4 xv = __ldg(&v[i]);
+            const float2 wa = pair_of(wd.x), wb = pair_of(wd.y), wc = pair_of(wd.z), we = pair_of(wd.w);
+            const float2 xa = pair_of(xv.x), xb = pair_of(xv.y), xc = pair_of(xv.z), xe = pair_of(xv.w);
+            sum = fmaf(wa.x, xa.x, sum); sum = fmaf(wa.y, xa.y, sum);
+            sum = fmaf(wb.x, xb.x, sum); sum = fmaf(wb.y, xb.y, sum);
+            sum = fmaf(wc.x, xc.x, sum); sum = fmaf(wc.y, xc.y, sum);
+            sum = fmaf(we.x, xe.x, sum); sum = fmaf(we.y, xe.y, sum);
+        }
+    }
+    const float z = warp_sum(sum);
+    if (!lane) {
+        if (part.fp32) {
+            static_cast<float*>(part.out)[row] = z;
+        } else {
+            static_cast<B*>(part.out)[row] = __float2bfloat16_rn(z);
+        }
+    }
+}
+
+// 16-lane half-warp Q6 kernel for cols == 768 (100% active lanes, 2 rows/warp = 8 rows/block).
+__global__ void __launch_bounds__(kFastWarps * 32)
+    project_1_q6_768_kernel(Projection part, const B* __restrict__ x) {
+    constexpr int blocks32 = 24;
+    const int tid = threadIdx.x, hlane = tid & 15, hrow = tid >> 4;
+    const int row = blockIdx.x * (kFastWarps * 2) + hrow;
+    if (row >= part.rows) { return; }
+    const unsigned* w = reinterpret_cast<const unsigned*>(part.weights.data) +
+                        std::int64_t(row) * blocks32 * 6;
+    const auto* sc    = static_cast<const unsigned short*>(part.weights.scales) +
+                        std::int64_t(row) * blocks32;
+    float sum = q6_eval16(w, sc, x, blocks32, 0, hlane);
+    sum      += q6_eval16(w, sc, x, blocks32, 0, hlane + 16);
+    sum      += q6_eval16(w, sc, x, blocks32, 1, hlane);
+    for (int d = 8; d; d >>= 1) { sum += __shfl_xor_sync(0xffffffff, sum, d); }
+    if (!hlane) {
+        if (part.fp32) {
+            static_cast<float*>(part.out)[row] = sum;
+        } else {
+            static_cast<B*>(part.out)[row] = __float2bfloat16_rn(sum);
+        }
+    }
+}
+
 template <int Mode>
 struct Columns;
 
 template <>
 struct Columns<0> {
     uint4 w[kWarpRows];
-
     __device__ __forceinline__ void load(const unsigned char* at, const unsigned short*, int r,
                                          int cols, int c, int lane) {
-        w[r] = *reinterpret_cast<const uint4*>(at + std::int64_t(r) * cols * 2 + 512 * c +
-                                               16 * lane);
+        w[r] = *reinterpret_cast<const uint4*>(at + std::int64_t(r) * cols * 2 + 512 * c + 16 * lane);
     }
-
     __device__ __forceinline__ void values(int r, int, float (&out)[8]) const {
-        const float2 a = pair_of(w[r].x), b = pair_of(w[r].y), d = pair_of(w[r].z),
-                     e = pair_of(w[r].w);
+        const float2 a = pair_of(w[r].x), b = pair_of(w[r].y), d = pair_of(w[r].z), e = pair_of(w[r].w);
         out[0] = a.x, out[1] = a.y, out[2] = b.x, out[3] = b.y;
         out[4] = d.x, out[5] = d.y, out[6] = e.x, out[7] = e.y;
     }
@@ -48,7 +225,6 @@ struct Columns<1> {
     uint2 low[kWarpRows];
     unsigned codes[kWarpRows];
     uint4 tail[kWarpRows];
-
     __device__ __forceinline__ void load(const unsigned char* at, const unsigned short*, int r,
                                          int cols, int c, int lane) {
         constexpr std::int64_t bytes = ops::detail::kCodedBytes<kChunk>;
@@ -57,7 +233,6 @@ struct Columns<1> {
         codes[r]      = *reinterpret_cast<const unsigned*>(p + kChunk + 4 * lane);
         tail[r]       = *reinterpret_cast<const uint4*>(p + kChunk / 2 * 3);
     }
-
     __device__ __forceinline__ void values(int r, int lane, float (&out)[8]) const {
         uint4 w = ops::detail::coded_words(low[r].x, low[r].y, codes[r],
                                            ops::detail::coded_base4(tail[r]));
@@ -75,12 +250,9 @@ struct Columns<1> {
     }
 };
 
-// Modes 2 and 3 share the scales' addressing: a lane's eight values sit in one 32-value block
-// (lane / 4), at values (lane % 4) * 8 of it.
 template <int Bits>
 struct RowColumns {
     float scale[kWarpRows] = {};
-
     __device__ __forceinline__ void load_scales(const unsigned short* scales, int r, int cols,
                                                 int c, int lane) {
         scale[r] = __half2float(
@@ -91,14 +263,11 @@ struct RowColumns {
 template <>
 struct Columns<2> : RowColumns<8> {
     uint2 code[kWarpRows];
-
     __device__ __forceinline__ void load(const unsigned char* at, const unsigned short* scales,
                                          int r, int cols, int c, int lane) {
-        code[r] = *reinterpret_cast<const uint2*>(at + std::int64_t(r) * cols + 256 * c +
-                                                  8 * lane);
+        code[r] = *reinterpret_cast<const uint2*>(at + std::int64_t(r) * cols + 256 * c + 8 * lane);
         load_scales(scales, r, cols, c, lane);
     }
-
     __device__ __forceinline__ void values(int r, int, float (&out)[8]) const {
         const auto* bytes = reinterpret_cast<const signed char*>(&code[r]);
 #pragma unroll
@@ -109,17 +278,13 @@ struct Columns<2> : RowColumns<8> {
 template <>
 struct Columns<3> : RowColumns<6> {
     uint2 word[kWarpRows];
-
     __device__ __forceinline__ void load(const unsigned char* at, const unsigned short* scales,
                                          int r, int cols, int c, int lane) {
-        // Eight codes occupy six bytes. The aligned words enclosing them start at byte
-        // 0, 4, 12 or 16 within a block. Neither load crosses the end of that block.
         const auto* p = reinterpret_cast<const unsigned*>(at) +
                         std::int64_t(r) * (cols / 32) * 6 + 48 * c + (3 * lane) / 2;
         word[r] = make_uint2(p[0], p[1]);
         load_scales(scales, r, cols, c, lane);
     }
-
     __device__ __forceinline__ void values(int r, int lane, float (&out)[8]) const {
         const unsigned a = word[r].x, b = word[r].y;
         const unsigned lo = __funnelshift_r(a, b, (lane & 1) * 16);
@@ -132,8 +297,6 @@ struct Columns<3> : RowColumns<6> {
     }
 };
 
-// Warp w of a block holds four rows, each as 32 partial FP32 sums; lane l multiplies columns
-// 8 l .. 8 l + 7 of every 256, the next 256 already on their way.
 template <int N, int Mode>
 __device__ __forceinline__ void project_rows(const Projection& part, int first,
                                              const B* __restrict__ x, int cols, int n) {
@@ -148,12 +311,10 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
             ? static_cast<const unsigned short*>(part.weights.scales) + std::int64_t(first) * (cols / 32)
             : nullptr;
     const auto* v = reinterpret_cast<const uint4*>(x) + lane;
-
     struct Chunk {
         Columns<Mode> w;
         uint4 x[N];
     };
-
     const auto load = [&](Chunk& z, int c) {
         if (c >= chunks) { return; }
 #pragma unroll
@@ -211,7 +372,6 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
     }
 }
 
-// Block b: 32 rows of one matrix.
 template <int N>
 __global__ void __launch_bounds__(256, N == 1 ? 2 : 1)
     project_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
@@ -238,18 +398,24 @@ void project(const Projection* list, int count, const B* x, int cols, int n, cud
     if (count < 1 || count > projection_parts || n < 1 || n > projection_tokens || cols % kChunk) {
         throw std::logic_error("Mistral 5 projections: invalid shape");
     }
+    if (n == 1 && count == 1 && cols == 768 && list[0].weights.bits == 6) {
+        const int blocks = (list[0].rows + kFastWarps * 2 - 1) / (kFastWarps * 2);
+        project_1_q6_768_kernel<<<blocks, kFastWarps * 32, 0, stream>>>(list[0], x);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     Parts parts;
     parts.count = count;
     int blocks  = 0;
     bool coded  = false;
     for (int i = 0; i < count; ++i) {
         parts.at[i] = list[i];
-        blocks += (list[i].rows + kRows - 1) / kRows;
+        blocks += (list[i].rows + (n == 1 ? kFastWarps : kRows) - 1) / (n == 1 ? kFastWarps : kRows);
         coded |= list[i].weights.coded;
     }
     if (n == 1) {
-        project_kernel<1><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
-    } else if (n == 2 && !coded) { // on Blackwell the kernel for four reads 12-bit words faster
+        project_1_fast_kernel<<<blocks, kFastWarps * 32, 0, stream>>>(parts, x, cols);
+    } else if (n == 2 && !coded) {
         project_kernel<2><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
     } else if (n <= 4) {
         project_kernel<4><<<blocks, 256, 0, stream>>>(parts, x, cols, n);

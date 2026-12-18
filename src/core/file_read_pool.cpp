@@ -19,6 +19,9 @@
 #    include <fcntl.h>
 #    include <unistd.h>
 #endif
+#if defined(__x86_64__) || defined(_M_X64)
+#    include <immintrin.h>
+#endif
 
 namespace ninfer {
 namespace {
@@ -151,7 +154,8 @@ void FileReadPool::read(std::span<const FileRead> reads,
         const auto& read = reads[part.read];
         const auto done  = [&] {
             auto& left = left_[part.read];
-            if (left.fetch_sub(1, std::memory_order_acq_rel) == 1) { left.notify_one(); }
+            const auto prev = left.fetch_sub(1, std::memory_order_acq_rel);
+            if ((prev & 0x7FFFFFFFU) == 1 && (prev & 0x80000000U)) { left.notify_one(); }
         };
         try {
             if (!failed.load(std::memory_order_relaxed)) {
@@ -167,9 +171,21 @@ void FileReadPool::read(std::span<const FileRead> reads,
     });
     try {
         for (std::size_t i = 0; landed && i < reads.size(); ++i) {
-            for (auto left = left_[i].load(std::memory_order_acquire); left != 0;
-                 left      = left_[i].load(std::memory_order_acquire)) {
-                left_[i].wait(left, std::memory_order_acquire);
+            constexpr int kSpinLimit = 250000;
+            int spins = 0;
+            for (auto left = left_[i].load(std::memory_order_acquire);
+                 (left & 0x7FFFFFFFU) != 0;
+                 left = left_[i].load(std::memory_order_acquire)) {
+                if (spins < kSpinLimit) {
+                    ++spins;
+#if defined(__x86_64__) || defined(_M_X64)
+                    _mm_pause();
+#endif
+                    continue;
+                }
+                const auto marked = left_[i].fetch_or(0x80000000U, std::memory_order_acq_rel) | 0x80000000U;
+                if ((marked & 0x7FFFFFFFU) == 0) { break; }
+                left_[i].wait(marked, std::memory_order_acquire);
             }
             if (failed.load(std::memory_order_relaxed)) { break; }
             if (!reads[i].destination.empty()) { landed(i); }

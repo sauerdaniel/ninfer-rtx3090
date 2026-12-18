@@ -5,37 +5,45 @@ namespace {
 
 template <int C>
 void run(const CpuRowsCall& call) {
-    const __m256 magnitudes = _mm256_setr_ps(0.F, .5F, 1.F, 1.5F, 2.F, 3.F, 4.F, 6.F);
-    const __m256i sign      = _mm256_set1_epi32(int(0x80000000U));
+    // Signed integer LUT of 2x MXFP4 E2M1 values: {-12,-8,-6,-4,-3,-2,-1,0,0,1,2,3,4,6,8,12}.
+    const __m128i lut  = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const std::int64_t stride         = std::int64_t(call.k / 32) * kMxfp4Block;
+    const std::uint8_t* const end_ptr = call.weights + std::int64_t(call.end) * stride;
     rows<C>(call, [&](const std::uint8_t* w, float* sums) {
-        __m256 acc[C][4];
-        for (auto& lanes : acc) {
-            for (auto& lane : lanes) { lane = _mm256_setzero_ps(); }
+        if (w + 2 * stride < end_ptr) {
+            _mm_prefetch(reinterpret_cast<const char*>(w + 2 * stride), _MM_HINT_T0);
+        } else if (w + stride < end_ptr) {
+            _mm_prefetch(reinterpret_cast<const char*>(w + stride), _MM_HINT_T0);
+        }
+        __m256 acc0[C], acc1[C];
+        for (int c = 0; c < C; ++c) {
+            acc0[c] = _mm256_setzero_ps();
+            acc1[c] = _mm256_setzero_ps();
         }
         for (int at = 0; at < call.k; at += 32, w += kMxfp4Block) {
-            const __m256 table = _mm256_mul_ps(magnitudes, _mm256_set1_ps(block_scale(w[0])));
-            for (int h = 0; h < 2; ++h) {
-                const __m256i codes = _mm256_cvtepu8_epi32(
-                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + 1 + 8 * h)));
-                // Columns 8 h .. (the low nibbles) and 16 + 8 h .. (the high ones).
-                const __m256 low = _mm256_castsi256_ps(
-                    _mm256_xor_si256(_mm256_castps_si256(_mm256_permutevar8x32_ps(table, codes)),
-                                     _mm256_and_si256(_mm256_slli_epi32(codes, 28), sign)));
-                const __m256 high = _mm256_castsi256_ps(
-                    _mm256_xor_si256(_mm256_castps_si256(_mm256_permutevar8x32_ps(
-                                         table, _mm256_srli_epi32(codes, 4))),
-                                     _mm256_and_si256(_mm256_slli_epi32(codes, 24), sign)));
-                for (int c = 0; c < C; ++c) {
-                    const float* x = call.x[c] + at + 8 * h;
-                    acc[c][h]      = _mm256_fmadd_ps(low, _mm256_loadu_ps(x), acc[c][h]);
-                    acc[c][2 + h]  = _mm256_fmadd_ps(high, _mm256_loadu_ps(x + 16), acc[c][2 + h]);
-                }
+            if ((at & 127) == 0 && at + 512 < call.k) {
+                _mm_prefetch(reinterpret_cast<const char*>(w + 272), _MM_HINT_T0);
+            }
+            const __m256 s    = _mm256_set1_ps(block_scale(w[0]));
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 1));
+            const __m128i lo  = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask));
+            const __m128i hi  = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), mask));
+            const __m256 w0   = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo));
+            const __m256 w1   = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8)));
+            const __m256 w2   = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi));
+            const __m256 w3   = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8)));
+            for (int c = 0; c < C; ++c) {
+                const float* x = call.x[c] + at;
+                __m256 d0      = _mm256_mul_ps(w0, _mm256_loadu_ps(x));
+                d0             = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + 8), d0);
+                __m256 d1      = _mm256_mul_ps(w2, _mm256_loadu_ps(x + 16));
+                d1             = _mm256_fmadd_ps(w3, _mm256_loadu_ps(x + 24), d1);
+                acc0[c]        = _mm256_fmadd_ps(s, d0, acc0[c]);
+                acc1[c]        = _mm256_fmadd_ps(s, d1, acc1[c]);
             }
         }
-        for (int c = 0; c < C; ++c) {
-            sums[c] =
-                tree(_mm256_add_ps(acc[c][0], acc[c][2]), _mm256_add_ps(acc[c][1], acc[c][3]));
-        }
+        for (int c = 0; c < C; ++c) { sums[c] = 0.5F * tree(acc0[c], acc1[c]); }
     });
 }
 
@@ -43,14 +51,10 @@ void run(const CpuRowsCall& call) {
 
 void cpu_rows_avx2(const CpuRowsCall& call) {
     switch (call.columns) {
-    case 1:
-        return run<1>(call);
-    case 2:
-        return run<2>(call);
-    case 3:
-        return run<3>(call);
-    default:
-        return run<4>(call);
+    case 1: return run<1>(call);
+    case 2: return run<2>(call);
+    case 3: return run<3>(call);
+    default: return run<4>(call);
     }
 }
 
