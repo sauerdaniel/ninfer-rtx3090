@@ -166,6 +166,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                            "Mistral 5 Nano");
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
+    run.holds       = options.structured_output;
     run.expert_cache_bytes = options.expert_cache_bytes;
     run.expert_lock        = hybrid.lock_cache;
     run.adaptive_cache     = hybrid.adaptive_cache;
