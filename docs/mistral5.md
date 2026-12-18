@@ -92,7 +92,13 @@ drafts. The block pairs a token embedding with the preceding hidden state,
 has its own sparse attention cache, and shares the target embedding. It drafts through a Q4_0 copy
 of the output matrix that the artifact stores beside it (0.42 GiB); `--full-draft-head` takes the
 BF16 matrix instead, as an artifact without the copy does. `--spec mtp --draft-tokens N` takes one
-to three drafts; [two were fastest](#measurements). The engine
+to three drafts; [two were fastest](#measurements). With `--adaptive-mtp` each round drafts one
+to `--draft-tokens`, the width with the most committed tokens a second by the drafts' measured
+survival and the measured round times ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)),
+and verifies every draft the floor keeps. It is not faster than the default: on an RTX A6000 with
+host experts, 512 greedy tokens of code, prose, arithmetic and a file edit decoded 86.0, 78.2, 103.8
+and 101.4 tok/s with `--adaptive-mtp --draft-tokens 2`, and 82.6, 76.8, 110.1 and 104.2 with three,
+against 86.9, 78.3, 104.0 and 103.6 with the default. The engine
 verifies them with the target's BF16 matrix. A verification keeps the recurrent state after every token, so a
 round that rejects drafts continues from the last accepted one without another pass. For copy proposals set `--lookup-ngram N`. The engine ignores
 `--ngram-draft-tokens` for this drafter.
