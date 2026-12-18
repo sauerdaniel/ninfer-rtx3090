@@ -32,7 +32,10 @@ struct Options {
 };
 
 struct Memory {
+    // kv_backed_bytes: what the device backs now, of kv_bytes at most. Beside an elastic expert
+    // cache the attention caches grow with their sequences (kv_grows).
     std::uint64_t kv_bytes{}, kv_backed_bytes{}, workspace_bytes{}, drafter_bytes{};
+    bool kv_grows{};
     ExpertDeliveryMemory experts;
 };
 
