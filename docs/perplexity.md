@@ -25,7 +25,10 @@ A [launch configuration file](https://iamwavecut.github.io/ninfer-all/docs/confi
 artifact (`--config FILE`); the command line overrides it.
 
 The default evaluation uses a 4,096-token context and a 2,048-token stride. Use `--context` and
-`--stride` to change that protocol, or score one UTF-8 file with `--text FILE`. The available Main
+`--stride` to change that protocol, or score one UTF-8 file with `--text FILE`.
+`--max-context N` allocates the engine for a larger serving capacity while keeping these scoring
+windows fixed. To check Mistral 5's single-token kernels instead of its chunked projections and
+grouped experts, run the same command with `NINFER_M5_SCORE=narrow`. The available Main
 KV representations are the server's: `bf16`, `int8`, `fp8`, `rk8v4`, `rk4v4`, `rk4v4-e8`,
 `rk2v4-e8`, `nvfp4`, `k8v4`, the [sealed](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) `sk4v4`, `sk4v2` and `sk2v2`, and `bf16p`, which scores as
 `bf16` does. Inkling 2 scores its MXFP8

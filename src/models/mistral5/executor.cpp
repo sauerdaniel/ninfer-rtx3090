@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <string_view>
 #include <stdexcept>
 #include <utility>
 
@@ -1383,9 +1385,14 @@ void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std
 }
 
 void Executor::score(std::uint32_t slot, Tokens input, std::size_t first, const LogitRows& take) {
-    score_chunks(input, std::min(kMaxLogitRows, options().prefill_chunk), {&take, first},
+    // Exercise the one-token generation path, including the unscored overlap of a sliding
+    // window. Keep the prompt workspace and cache sized exactly as in a normal launch.
+    const char* mode = std::getenv("NINFER_M5_SCORE");
+    const bool decode = mode && std::string_view(mode) == "narrow";
+    const auto chunk = decode ? 1U : std::min(kMaxLogitRows, options().prefill_chunk);
+    score_chunks(input, chunk, {&take, first},
                  [&](Tokens part, std::uint32_t rows) {
-                     forward(slot, part, rows);
+                     forward(slot, part, decode ? 1U : rows);
                      return rows ? logits(rows) : Tensor{};
                  });
 }

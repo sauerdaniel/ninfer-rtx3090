@@ -59,6 +59,7 @@ struct Options {
     std::optional<std::filesystem::path> text;
     std::optional<std::filesystem::path> output;
     std::uint32_t context     = 4096;
+    std::uint32_t capacity    = 0;
     std::uint32_t stride      = 2048;
     bool disjoint             = false;
     int device                = 0;
@@ -129,7 +130,7 @@ std::string usage_text() {
            "(--corpus <manifest.json> [--quick] | --text <utf8-file>)\n"
            "       (<model.ninfer> may also be OWNER/REPO or OWNER/REPO:FILE, a Hugging Face\n"
            "        repository's artifact, fetched once into the Hub's cache)\n"
-           "       [--context N] [--stride N | --disjoint] [--device N | --devices A,B,...]\n"
+           "       [--context N] [--max-context N] [--stride N | --disjoint] [--device N | --devices A,B,...]\n"
            "       [--tensor-parallel] [--tensor-split A,B,...]\n"
            "       [--tensor-attention heads|positions] [--invariant-attention]\n"
            "       [--expert-placement contiguous|hot]\n"
@@ -225,6 +226,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                    [&](bool on) { out.quick = on; })) {
         } else if (option == "--context") {
             out.context = parse_integer<std::uint32_t>(value("--context"), "context");
+        } else if (option == "--max-context") {
+            out.capacity = parse_integer<std::uint32_t>(value("--max-context"), "max-context");
         } else if (option == "--stride") {
             out.stride = parse_integer<std::uint32_t>(value("--stride"), "stride");
         } else if (ninfer::product::switch_option(option, "disjoint",
@@ -409,6 +412,9 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         throw ninfer::product::OptionConflict({"quick", "corpus"}, "--quick requires --corpus");
     }
     if (out.context < 2) { usage_error("--context must be at least 2"); }
+    if (out.capacity && out.capacity < out.context) {
+        usage_error("--max-context must hold a full --context scoring window");
+    }
     if (!out.disjoint && (out.stride == 0 || out.stride >= out.context)) {
         throw ninfer::product::OptionConflict(
             {"stride", "context", "disjoint"},
@@ -566,7 +572,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.hybrid_experts.route_bias_prompts = options.hybrid_experts.route_bias > 0;
     engine_options.ngram_table                   = options.ngram_table;
     engine_options.kv_resident_positions         = options.kv_resident;
-    engine_options.max_context      = options.context;
+    engine_options.max_context      = options.capacity ? options.capacity : options.context;
     engine_options.qsa_indexer_dtype = options.qsa_indexer_dtype;
     engine_options.kv_cache         = options.kv;
     engine_options.kv_cache_automatic = !options.kv_explicit;
@@ -770,6 +776,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
          {{"purpose", "causal_scoring"},
           {"device", options.device},
           {"context_tokens", options.context},
+          {"capacity_tokens", options.capacity ? options.capacity : options.context},
           {"rope_yarn", options.rope_yarn},
           {"rope_yarn_factor", options.rope_yarn_factor},
           {"rope_scaling_factor", options.rope_scaling_factor},
