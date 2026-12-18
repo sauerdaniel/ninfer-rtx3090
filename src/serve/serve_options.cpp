@@ -1798,6 +1798,19 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                      parse_nonnegative_int(text, "mtp-attention-window")));
             continue;
         }
+        if (arg == "--dense-bits") {
+            const std::string text = require_value("--dense-bits");
+            if (text == "6") {
+                options.dense_bits = 6;
+            } else if (text == "8") {
+                options.dense_bits = 8;
+            } else if (text == "mixed") {
+                options.dense_bits = -1;
+            } else {
+                throw std::invalid_argument("--dense-bits takes 6, 8 or mixed (Mistral 5 Nano)");
+            }
+            continue;
+        }
         if (product::switch_option(arg, "lm-head-q4", [&](bool on) { options.lm_head_q4 = on; })) {
             continue;
         }

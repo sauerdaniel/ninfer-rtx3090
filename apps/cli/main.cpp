@@ -449,6 +449,7 @@ int main(int argc, char** argv) {
         engine_options.cuda_graph_mode          = cli.cuda_graph_mode;
         engine_options.gpu_clock_floor_mhz      = cli.gpu_clock_floor_mhz;
         engine_options.lm_head_q4               = cli.lm_head_q4;
+        engine_options.dense_bits               = cli.dense_bits;
         engine_options.lm_head_q6               = cli.lm_head_q6;
         engine_options.embedding_q4             = cli.embedding_q4;
         engine_options.embedding_q6             = cli.embedding_q6;

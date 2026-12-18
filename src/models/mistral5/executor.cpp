@@ -468,7 +468,7 @@ struct Executor::Impl {
             for (const Matrix* w : {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate, &l.idx_q,
                                     &l.idx_k, &l.idx_w, &l.up, &l.down, &l.router, &l.compress,
                                     &l.expand}) {
-                sum += w->coded ? w->values : 0;
+                sum += w->coded || w->bits ? w->values : 0;
             }
             most = std::max(most, sum);
         }
@@ -525,7 +525,7 @@ struct Executor::Impl {
         for (int first = 0; first < rows; first += band) {
             const int count = std::min(band, rows - first);
             Weight weights  = static_cast<const B*>(w.data) + std::int64_t(first) * cols;
-            if (w.coded) { weights = words_of(w, first, count, cols); }
+            if (w.coded || w.bits) { weights = words_of(w, first, count, cols); }
             wide_linear(weights, x,
                         static_cast<std::byte*>(out) + first * (fp32 ? sizeof(float) : sizeof(B)),
                         rows, count, cols, n, fp32);

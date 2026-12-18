@@ -93,6 +93,7 @@ struct Options {
     bool kv_explicit = false;
     ninfer::QsaIndexerDtype qsa_indexer_dtype = ninfer::QsaIndexerDtype::Fp32; // --qsa-indexer-dtype
     bool quick                          = false;
+    std::int32_t dense_bits             = 0;
     bool lm_head_q4                     = false;
     bool lm_head_q6                     = false;
     bool embedding_q4                   = false;
@@ -151,7 +152,7 @@ std::string usage_text() {
            "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|"
            "sk4v4|sk4v2|sk2v2|mxfp8]\n"
            "       [--qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3] [--output <directory>]\n"
-           "       [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4] "
+           "       [--dense-bits 6|8|mixed] [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4] "
            "[--gdn-state-fp16]\n"
            "       [--embedding-residency device|host]\n"
            "       [--lora FNAME[,...]] [--lora-scaled FNAME:SCALE[,...]]\n"
@@ -282,6 +283,17 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             out.qsa_indexer_dtype = *dtype;
         } else if (option == "--output") {
             out.output = std::filesystem::path(value("--output"));
+        } else if (option == "--dense-bits") {
+            const std::string text(value("--dense-bits"));
+            if (text == "6") {
+                out.dense_bits = 6;
+            } else if (text == "8") {
+                out.dense_bits = 8;
+            } else if (text == "mixed") {
+                out.dense_bits = -1;
+            } else {
+                usage_error("--dense-bits takes 6, 8 or mixed (Mistral 5 Nano)");
+            }
         } else if (ninfer::product::switch_option(option, "lm-head-q4",
                                                    [&](bool on) { out.lm_head_q4 = on; })) {
         } else if (ninfer::product::switch_option(option, "lm-head-q6",
@@ -560,6 +572,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.kv_cache_automatic = !options.kv_explicit;
     engine_options.loop_kv          = options.loop_kv;
     engine_options.loop_depth       = options.loop_depth;
+    engine_options.dense_bits       = options.dense_bits;
     engine_options.lm_head_q4       = options.lm_head_q4;
     engine_options.lm_head_q6       = options.lm_head_q6;
     engine_options.embedding_q4     = options.embedding_q4;

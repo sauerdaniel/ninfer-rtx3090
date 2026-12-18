@@ -804,6 +804,11 @@ struct EngineOptions {
     // +0.01% perplexity; embedding_q4 halves the token embedding with no measurable perplexity
     // change. lm_head_q4 and lm_head_q6 are mutually exclusive.
     bool lm_head_q6                        = false;
+    // Mistral 5 Nano: store the dense (non-expert) matrices at 8 or 6 bits a weight while the
+    // weights load (--dense-bits 8|6), freeing device memory for the expert cache; -1 is the
+    // measured mix (6 for dense, shared, latent and attention matrices, 8 for the mixer, the
+    // index and the MTP linear). 0 (default): as stored. Lossy: it costs perplexity.
+    std::int32_t dense_bits                = 0;
     bool embedding_q4                      = false;
     // Q6G64 token embedding: the narrower-model option where Q4 costs measurable perplexity
     // (the 35B-A3B's 2048-wide table). Mutually exclusive with embedding_q4.

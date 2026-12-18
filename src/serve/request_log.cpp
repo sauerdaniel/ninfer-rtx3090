@@ -827,6 +827,7 @@ std::string format_server_start_json(
         {"kv_cache", kv_cache_name(engine_options.kv_cache)},
         {"vision", engine_options.enable_vision},
         {"cuda_graph", engine_options.cuda_graph_mode == ninfer::CudaGraphMode::On},
+        {"dense_bits", engine_options.dense_bits},
         {"lm_head_q4", engine_options.lm_head_q4},
         {"lm_head_q6", engine_options.lm_head_q6},
         {"embedding_q4", engine_options.embedding_q4},

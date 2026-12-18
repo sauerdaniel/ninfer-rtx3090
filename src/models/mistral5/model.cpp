@@ -3,12 +3,109 @@
 #include "core/device_launch.h"
 #include "core/weight_view.h"
 #include "models/expert_pinning.h"
+#include "models/mistral5/kernels.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <string_view>
 #include <cstdio>
 #include <type_traits>
 #include <utility>
+
+namespace {
+
+// BF16 bits to FP32.
+[[nodiscard]] float bf16_float(std::uint16_t bits) {
+    const std::uint32_t wide = std::uint32_t(bits) << 16;
+    float out;
+    std::memcpy(&out, &wide, sizeof(out));
+    return out;
+}
+
+// FP32 to FP16 bits, round to nearest even. Quantization scales are small positive values far
+// from the overflow and underflow edges, where this stays exact to <0.1%.
+[[nodiscard]] std::uint16_t float_half(float value) {
+    std::uint32_t x;
+    std::memcpy(&x, &value, sizeof(x));
+    const std::uint32_t sign = (x & 0x80000000U) >> 16;
+    int exponent             = int((x >> 23) & 0xffU) - 127 + 15;
+    std::uint32_t mantissa   = x & 0x7fffffU;
+    if (exponent >= 31) { return static_cast<std::uint16_t>(sign | 0x7c00U); }
+    if (exponent <= 0) {
+        if (exponent < -10) { return static_cast<std::uint16_t>(sign); }
+        mantissa |= 0x800000U;
+        const std::uint32_t shift = static_cast<std::uint32_t>(14 - exponent);
+        const std::uint32_t add = ((1U << (shift - 1)) - 1U) + ((mantissa >> shift) & 1U);
+        return static_cast<std::uint16_t>(sign | ((mantissa + add) >> shift));
+    }
+    const std::uint32_t add = 0xfffU + ((mantissa >> 13) & 1U);
+    return static_cast<std::uint16_t>(sign | (std::uint32_t(exponent) << 10) +
+                                       ((mantissa + add) >> 13));
+}
+
+// A 12-bit block (QType::BF16_C12_G256) of 256 values in 400 bytes to its BF16 words, exactly
+// (the layout in core/qtype.h; the device decoder is ops/hyper_connection/coded_bf16.cuh).
+void decode_c12_block(const std::byte* block, std::uint16_t* out) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(block);
+    std::uint32_t tail[4];
+    std::memcpy(tail, bytes + 384, 16);
+    const unsigned base = tail[0] & 0xffU;
+    for (int i = 0; i < 256; ++i) {
+        const unsigned code_byte = bytes[256 + (i / 8) * 4 + (i % 8) % 4];
+        const unsigned nibble    = (i % 8) < 4 ? code_byte & 0xfU : code_byte >> 4;
+        const unsigned high      = (base + (nibble & 7U)) | ((nibble & 8U) << 4);
+        out[i]                   = static_cast<std::uint16_t>((high << 8) | bytes[i]);
+    }
+    const int fixes = int((tail[0] >> 8) & 0xffU);
+    for (int k = 0; k < fixes; ++k) {
+        const unsigned word   = tail[(k + 1) >> 1];
+        const unsigned record = (word >> (16 * ((k + 1) & 1))) & 0xffffU;
+        const int index       = int(record & 511U);
+        if (index < 256) {
+            out[index] = static_cast<std::uint16_t>((out[index] & 0x80ffU) | ((record >> 9) << 8));
+        }
+    }
+}
+
+// BF16 words [rows, cols] to the --dense-bits layout kernels::quantize_rows writes, on the host:
+// codes block by block (32 values), then every block's FP16 scale.
+void quantize_rows_host(const std::uint16_t* source, std::int64_t rows, int cols, int bits,
+                        std::byte* packed) {
+    const std::size_t blocks  = std::size_t(rows) * std::size_t(cols / 32);
+    const std::size_t scale_at =
+        std::size_t(ninfer::models::mistral5::kernels::rows_scale_offset(bits, rows, cols));
+    const float levels = bits == 6 ? 31.0F : 127.0F;
+    for (std::size_t block = 0; block < blocks; ++block) {
+        const std::uint16_t* in = source + block * 32;
+        float amax              = 0.0F;
+        for (int j = 0; j < 32; ++j) { amax = std::max(amax, std::fabs(bf16_float(in[j]))); }
+        const float scale  = amax / levels;
+        const auto half    = float_half(scale);
+        std::memcpy(packed + scale_at + block * 2, &half, 2);
+        int q[32];
+        for (int j = 0; j < 32; ++j) {
+            const float v = scale > 0.0F ? bf16_float(in[j]) / scale : 0.0F;
+            q[j]          = std::clamp(int(std::lround(v)), -int(levels), int(levels));
+        }
+        if (bits == 8) {
+            auto* out = reinterpret_cast<std::int8_t*>(packed + block * 32);
+            for (int j = 0; j < 32; ++j) { out[j] = static_cast<std::int8_t>(q[j]); }
+        } else {
+            std::uint64_t word[3] = {0, 0, 0};
+            for (int j = 0; j < 32; ++j) {
+                const auto code = std::uint64_t(q[j] + 31);
+                const int bit = 6 * j, at = bit >> 6, shift = bit & 63;
+                word[at] |= code << shift;
+                if (shift > 58) { word[at + 1] |= code >> (64 - shift); }
+            }
+            std::memcpy(packed + block * 24, word, 24);
+        }
+    }
+}
+
+} // namespace
 
 namespace ninfer::models::mistral5 {
 
@@ -24,7 +121,8 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
                             const std::filesystem::path& routing_profile,
                             std::optional<std::uint64_t> expert_cache_bytes,
-                            std::uint32_t max_context, bool mtp, bool draft_head, bool vision, bool host_embedding,
+                            std::uint32_t max_context, int dense_bits, bool mtp,
+                            bool draft_head, bool vision, bool host_embedding,
                             DeviceContext& device, const StartupObserver* observer) {
     const auto& c = reader.directory().component("text").config;
     const auto& g = c.at("gdp");
@@ -106,6 +204,64 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         if (where == artifact::Residency::Device) { pending.emplace_back(data, object); }
         return ref;
     };
+    // --dense-bits: a dense Matrix requantized at load. Its BF16 words (the artifact's own, or
+    // its 12-bit blocks decoded here) are read from the files as it is bound, encoded, uploaded
+    // and dropped: no BF16 device or host copy stays. `kind` selects the mix's width.
+    const auto bind_dense = [&](Matrix& slot, const std::string& name, artifact::Shape shape,
+                                const char* kind) {
+        int bits = dense_bits;
+        if (dense_bits == -1) { // the mix: the wide readers at 6, the rest at 8
+            bits = std::string_view(kind) == "mixer" || std::string_view(kind) == "index" ||
+                           std::string_view(kind) == "mtp"
+                       ? 8
+                       : 6;
+        }
+        const auto rows = std::int64_t(shape[0]), cols = std::int64_t(shape[1]);
+        if (bits == 0 || cols % 32 != 0) {
+            bind(slot, name, std::move(shape));
+            return;
+        }
+        const auto& binding = reader.directory().bindings.at(component + name);
+        if (binding.parts.size() != 1 || binding.parts[0].begin != 0) {
+            throw artifact::ArtifactError(name +
+                                          " needs a contiguous weight at the start of its object");
+        }
+        const auto object  = binding.parts.front().object;
+        const QType stored = reader.geometry(object).format;
+        std::vector<std::uint16_t> words;
+        words.resize(std::size_t(rows * cols));
+        if (stored == QType::BF16) {
+            auto ref = binder.parameter(component + name, shape, artifact::Residency::Values,
+                                        std::nullopt);
+            const auto values = binder.values(ref.binding, QType::BF16);
+            std::memcpy(words.data(), values.data.data(), values.data.size());
+        } else if (stored == QType::BF16_C12_G256) {
+            const auto& tensor = reader.directory().tensor(object);
+            std::vector<std::byte> coded(tensor.bytes);
+            reader.read_into(tensor.offset, coded);
+            const std::size_t blocks = std::size_t(rows * cols) / 256;
+            if (coded.size() != blocks * 400) {
+                throw artifact::ArtifactError(name + " needs whole 12-bit blocks");
+            }
+            for (std::size_t block = 0; block < blocks; ++block) {
+                decode_c12_block(coded.data() + block * 400, words.data() + block * 256);
+            }
+        } else {
+            throw artifact::ArtifactError(name + " needs BF16 words, plain or in 12 bits each");
+        }
+        std::vector<std::byte> packed(std::size_t(kernels::rows_bytes(bits, rows, int(cols))));
+        quantize_rows_host(words.data(), rows, int(cols), bits, packed.data());
+        DeviceBuffer storage(packed.size());
+        storage.copy_from_host(packed.data(), packed.size());
+        slot.data   = storage.p;
+        slot.scales = static_cast<const std::byte*>(storage.p) +
+                      kernels::rows_scale_offset(bits, rows, int(cols));
+        slot.bits   = bits;
+        slot.values = rows * cols;
+        out.coded   = true; // a wide call decodes it like a coded matrix (executor's words)
+        out.coded_values = std::max(out.coded_values, slot.values);
+        out.dense_storage.push_back(std::move(storage));
+    };
     const auto table =
         bind(out.embedding, "tok_embeddings/weight", {vocab, hidden}, QType::BF16,
              host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
@@ -130,7 +286,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             bind(d.norm_e, "norm_e/weight", {hidden});
             bind(d.norm_h, "norm_h/weight", {hidden});
             bind(d.norm, "norm/weight", {hidden});
-            bind(d.linear, "linear/weight", {hidden, hidden * 2});
+            bind_dense(d.linear, "linear/weight", {hidden, hidden * 2}, "mtp");
         }
         if (pattern[i] == 'E') { continue; }
         auto& l               = drafting ? out.mtp->layer : out.layers.emplace_back();
@@ -147,35 +303,35 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         };
         if (l.kind == '-') {
             connection(l.ffn, "ffn");
-            bind(l.up, p + "ffn/ffn/w1/weight", {12288, hidden});
-            bind(l.down, p + "ffn/ffn/w2/weight", {hidden, 12288});
+            bind_dense(l.up, p + "ffn/ffn/w1/weight", {12288, hidden}, "dense");
+            bind_dense(l.down, p + "ffn/ffn/w2/weight", {hidden, 12288}, "dense");
             continue;
         }
         connection(l.mixer, "attention");
         const auto a = p + "attention/";
         if (l.kind == 'M') {
             l.state = out.recurrent++;
-            bind(l.q, a + "wq/weight", {3072, hidden});
-            bind(l.k, a + "wk/weight", {9216, hidden});
-            bind(l.v, a + "wv/weight", {4608, hidden});
+            bind_dense(l.q, a + "wq/weight", {3072, hidden}, "mixer");
+            bind_dense(l.k, a + "wk/weight", {9216, hidden}, "mixer");
+            bind_dense(l.v, a + "wv/weight", {4608, hidden}, "mixer");
             bind(l.q_conv, a + "q_conv1d/weight", {3072, 4});
             bind(l.k_conv, a + "k_conv1d/weight", {9216, 4});
             bind(l.v_conv, a + "v_conv1d/weight", {4608, 4});
             bind(l.decay, a + "w_decay/weight", {24, hidden});
             bind(l.beta, a + "w_beta/weight", {72, hidden});
-            bind(l.gate, a + "wo_gate/weight", {1536, hidden});
+            bind_dense(l.gate, a + "wo_gate/weight", {1536, hidden}, "mixer");
             bind(l.a_log, a + "decay/A_log", {24});
             bind(l.dt, a + "decay/dt_bias", {24});
             bind(l.o_norm, a + "o_norm/weight", {1536});
-            bind(l.out, a + "wo/weight", {hidden, 1536});
+            bind_dense(l.out, a + "wo/weight", {hidden, 1536}, "mixer");
         } else {
             l.state = out.attention++;
-            bind(l.q, a + "wq/weight", {4096, hidden});
-            bind(l.k, a + "wk/weight", {256, hidden});
-            bind(l.v, a + "wv/weight", {256, hidden});
-            bind(l.out, a + "wo/weight", {hidden, 4096});
+            bind_dense(l.q, a + "wq/weight", {4096, hidden}, "attn");
+            bind_dense(l.k, a + "wk/weight", {256, hidden}, "attn");
+            bind_dense(l.v, a + "wv/weight", {256, hidden}, "attn");
+            bind_dense(l.out, a + "wo/weight", {hidden, 4096}, "attn");
             const auto j = a + "indexer/";
-            bind(l.idx_q, j + "wq_b/weight", {512, hidden});
+            bind_dense(l.idx_q, j + "wq_b/weight", {512, hidden}, "index");
             bind(l.idx_k, j + "wk/weight", {128, hidden});
             bind(l.idx_w, j + "weights_proj/weight", {4, hidden});
             bind(l.idx_norm, j + "q_input_norm/weight", {hidden});
@@ -190,11 +346,11 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         bind(l.pre_norm, p + "shortcut_moe_pre_norm/weight", {hidden});
         bind(l.router, p + "gate/weight", {experts, hidden});
         bind(l.bias, p + "router_biases", {experts}, QType::FP32);
-        bind(l.compress, p + "routed_expert_down_proj/weight", {latent, hidden});
+        bind_dense(l.compress, p + "routed_expert_down_proj/weight", {latent, hidden}, "latent");
         bind(l.latent_norm, p + "routed_expert_norm/weight", {latent});
-        bind(l.expand, p + "routed_expert_up_proj/weight", {hidden, latent});
-        bind(l.up, p + "shared_experts/w1/weight", {width, hidden});
-        bind(l.down, p + "shared_experts/w2/weight", {hidden, width});
+        bind_dense(l.expand, p + "routed_expert_up_proj/weight", {hidden, latent}, "latent");
+        bind_dense(l.up, p + "shared_experts/w1/weight", {width, hidden}, "shared");
+        bind_dense(l.down, p + "shared_experts/w2/weight", {hidden, width}, "shared");
         const auto where = placement == ExpertResidency::Device ? artifact::Residency::Device
                            : placement == ExpertResidency::Host ? artifact::Residency::PinnedOrFiles
                                                                 : artifact::Residency::Values;

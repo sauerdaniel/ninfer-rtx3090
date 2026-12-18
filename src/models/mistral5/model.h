@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/device_buffer.h"
 #include "core/weight.h"
 #include "models/mistral5/weights.h"
 #include "models/expert_banks.h"
@@ -52,6 +53,8 @@ struct Model {
     std::optional<Drafter> mtp;
     std::vector<Layer> layers;
     std::vector<ExpertBanks> banks;
+    // The --dense-bits matrices' device buffers (codes, then their scales).
+    std::vector<DeviceBuffer> dense_storage;
     int recurrent = 0, attention = 0, routed = 0;
 
     const auto& resources() const { return frontend; }
@@ -68,7 +71,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
                             const std::filesystem::path& routing_profile,
                             std::optional<std::uint64_t> expert_cache_bytes,
-                            std::uint32_t max_context, bool mtp, bool draft_head, bool vision, bool host_embedding,
+                            std::uint32_t max_context, int dense_bits, bool mtp, bool draft_head, bool vision, bool host_embedding,
                             DeviceContext& device, const StartupObserver* observer);
 
 } // namespace ninfer::models::mistral5

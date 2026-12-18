@@ -12,11 +12,16 @@ inline constexpr char pattern[] =
 
 using Weight = const void*;
 
-// A matrix in BF16 words, or in the same words in 12 bits each (QType::BF16_C12_G256).
+// A matrix in BF16 words, or in the same words in 12 bits each (QType::BF16_C12_G256), or
+// requantized at load (--dense-bits): codes of 32 values a block -- int8 (bits 8) or six bits
+// offset by 31 (bits 6) -- with `scales` the FP16 scale of every block, in Matrix's own buffer
+// after the codes.
 struct Matrix {
     Weight data{};
     bool coded          = false;
     std::int64_t values = 0; // rows times columns
+    const void* scales  = nullptr; // --dense-bits: [rows][cols / 32] FP16 block scales
+    int bits            = 0;       // --dense-bits: the codes' width, 8 or 6; 0: stored form
 
     explicit operator bool() const { return data; }
 };

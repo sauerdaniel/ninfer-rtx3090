@@ -114,7 +114,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
-                      hybrid.routing_profile, options.expert_cache_bytes, options.max_context, mtp,
+                      hybrid.routing_profile, options.expert_cache_bytes, options.max_context,
+                      options.dense_bits, mtp,
                       draft_head,
                       options.enable_vision,
                       options.embedding_residency == EmbeddingResidency::Host, device,

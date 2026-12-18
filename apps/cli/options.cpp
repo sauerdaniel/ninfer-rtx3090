@@ -342,6 +342,10 @@ std::string usage_text(const char* argv0) {
            "                                Inkling 2, DeepSeek-V4.1 and Hy4-Flash)\n"
            "\n"
            "PRECISION & KERNELS (off by default)\n"
+           "  --dense-bits 6|8|mixed        Mistral 5 Nano: store the dense matrices at 6 or 8\n"
+           "                                bits a weight while loading (mixed: 6 for the wide\n"
+           "                                matrices, 8 for the rest); frees device memory for\n"
+           "                                the expert cache at some perplexity\n"
            "  --lm-head-q4 | --lm-head-q6   store the output head as Q4 or Q6 while loading\n"
            "  --embedding-q4 | --embedding-q6\n"
            "                                store the token embedding as Q4 or Q6 while\n"
@@ -631,6 +635,17 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         } else if (product::switch_option(arg, "full-draft-head", [&](bool on) {
                        options.speculative.proposal_head = on ? ProposalHead::Full : ProposalHead::Auto;
                    })) {
+        } else if (arg == "--dense-bits") {
+            const std::string text(value(arg));
+            if (text == "6") {
+                options.dense_bits = 6;
+            } else if (text == "8") {
+                options.dense_bits = 8;
+            } else if (text == "mixed") {
+                options.dense_bits = -1;
+            } else {
+                throw std::invalid_argument("--dense-bits takes 6, 8 or mixed (Mistral 5 Nano)");
+            }
         } else if (product::switch_option(arg, "lm-head-q4",
                                           [&](bool on) { options.lm_head_q4 = on; })) {
         } else if (product::switch_option(arg, "lm-head-q6",
