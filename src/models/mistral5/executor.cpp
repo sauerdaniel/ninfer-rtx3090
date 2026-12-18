@@ -1165,38 +1165,54 @@ struct Executor::Impl {
         // Beside the forked experts a verification's kernels leave the memory nothing to read ahead
         // with: two drafts on an RTX PRO 6000 ran 202 tok/s with it and 206 without.
         reads_ahead      = ahead && n <= (forked ? 1 : ahead->columns());
+        // A layer's last write waits for the next layer's reads and runs in their kernel, when the
+        // call takes the layers in one chunk; a chunked call writes at each layer's end.
+        const bool carries     = n == chunk;
+        kernels::Write pending = {};
+        const auto connect     = [&](float* residual, std::initializer_list<kernels::Read> reads,
+                                 int n) {
+            kernels::connect(residual, pending, reads, n, stream);
+            pending = {};
+        };
         const auto layer = [&](const Layer& l, float* residual, const int* at, int n, int limit) {
             if (l.kind == 'M') {
                 read_ahead({{l.q, 3072}, {l.k, 9216}, {l.v, 4608}, {l.gate, 1536}});
             } else if (l.kind != '-') {
                 read_ahead({{l.q, 4096}, {l.k, 256}, {l.v, 256}});
             }
+            const kernels::Read mixer_input{l.mixer.read, l.mixer.norm, x},
+                ffn_input{l.ffn.read, l.ffn.norm, x};
             if (l.bank >= 0) {
-                // Both readers see the same pre-mixer residual. Overlap the expert
-                // transfer with the mixer and the shared MLP.
-                kernels::read(residual, l.shortcut, l.pre_norm, routed, n, stream);
+                // The experts' and the next block's readers see the same residual; neither the
+                // routing nor the forked experts touch x. Overlap the expert transfer with the
+                // mixer and the shared MLP.
+                connect(residual, {{l.shortcut, l.pre_norm, routed}, l.kind != '-' ? mixer_input : ffn_input},
+                        n);
                 if (forked) {
                     fork_experts(l, routed, n);
                 } else {
                     route(l, routed, down, n);
                 }
+            } else {
+                connect(residual, {l.kind != '-' ? mixer_input : ffn_input}, n);
             }
             if (l.kind != '-') {
-                kernels::read(residual, l.mixer.read, l.mixer.norm, x, n, stream);
                 mixer(l, parts, x, y, tmp, n, at, limit);
-                kernels::write(residual, l.mixer, y, nullptr, n, stream);
-                if (l.bank < 0) { return; }
+                pending = {&l.mixer, y, nullptr};
+                if (l.bank >= 0) { connect(residual, {ffn_input}, n); }
             }
-            kernels::read(residual, l.ffn.read, l.ffn.norm, x, n, stream);
-            feed_forward(l, x, y, tmp, n);
-            if (l.bank >= 0) {
-                if (forked) {
-                    join_experts();
-                } else {
-                    routed_experts(l, down, x, routed, tmp, n);
+            if (l.kind == '-' || l.bank >= 0) {
+                feed_forward(l, x, y, tmp, n);
+                if (l.bank >= 0) {
+                    if (forked) {
+                        join_experts();
+                    } else {
+                        routed_experts(l, down, x, routed, tmp, n);
+                    }
                 }
+                pending = {&l.ffn, y, l.bank >= 0 ? routed : nullptr};
             }
-            kernels::write(residual, l.ffn, y, l.bank >= 0 ? routed : nullptr, n, stream);
+            if (!carries) { connect(residual, {}, n); }
         };
         keeps_decoded = model.coded && n > chunk;
         for (const Layer& l : model.layers) {
@@ -1213,8 +1229,9 @@ struct Executor::Impl {
             const int m = std::min(chunk, n - row), kept = row + m == n ? rows : 0;
             const int outputs = model.mtp ? m : kept;
             if (!outputs) { continue; }
-            kernels::read(residual + std::int64_t(row + m - outputs) * 3 * hidden, model.readout,
-                          model.norm, x, outputs, stream);
+            const kernels::Read readout{model.readout, model.norm, x};
+            if (pending.connection && outputs < n) { connect(residual, {}, n); }
+            connect(residual + std::int64_t(row + m - outputs) * 3 * hidden, {readout}, outputs);
             if (model.mtp) {
                 for (std::size_t i = 0; i < parts.size(); ++i) {
                     const Part& part = parts[i];
@@ -1234,6 +1251,7 @@ struct Executor::Impl {
                        static_cast<B*>(logits.p) + first * vocab, vocab, hidden, kept);
             }
         }
+        if (pending.connection) { connect(residual, {}, n); }
         if (reads_ahead) { ahead->join(stream); }
         reads_ahead = false;
     }

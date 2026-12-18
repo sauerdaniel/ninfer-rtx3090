@@ -56,51 +56,78 @@ __global__ void embed_kernel(const int* ids, Weight embedding, float* residual) 
     }
 }
 
-__global__ void read_kernel(const float* streams, Weight logit, Weight norm, B* x) {
-    const auto* r =
-        reinterpret_cast<const float4*>(streams + std::int64_t(blockIdx.x) * 3 * hidden);
-    auto* y          = reinterpret_cast<uint2*>(x + std::int64_t(blockIdx.x) * hidden);
-    const float w[3] = {sigmoid(get(logit, 0)), sigmoid(get(logit, 1)), sigmoid(get(logit, 2))};
-    float4 z[kTurns];
+// One read of a token's streams `v` (Read).
+__device__ __forceinline__ void take(const Read& read, const float4 (&v)[3][kTurns],
+                                     std::int64_t pos) {
+    constexpr int T = 256, turns = kTurns;
+    auto* y          = reinterpret_cast<uint2*>(read.out + pos);
+    const float w[3] = {sigmoid(get(read.logit, 0)), sigmoid(get(read.logit, 1)),
+                        sigmoid(get(read.logit, 2))};
+    float4 z[turns];
     float sq = 0;
 #pragma unroll
-    for (int j = 0; j < kTurns; ++j) {
-        const int i = j * 256 + threadIdx.x;
-        z[j]        = {0.f, 0.f, 0.f, 0.f};
+    for (int j = 0; j < turns; ++j) {
+        z[j] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int s = 0; s < 3; ++s) {
-            const float4 v = r[i + s * (hidden / 4)];
-            z[j].x += w[s] * v.x, z[j].y += w[s] * v.y, z[j].z += w[s] * v.z, z[j].w += w[s] * v.w;
+            const float4 u = v[s][j];
+            z[j].x += w[s] * u.x, z[j].y += w[s] * u.y, z[j].z += w[s] * u.z, z[j].w += w[s] * u.w;
         }
         sq += z[j].x * z[j].x + z[j].y * z[j].y + z[j].z * z[j].z + z[j].w * z[j].w;
     }
     const float inv = rsqrtf(reduce(sq) / hidden + 1e-5f);
 #pragma unroll
-    for (int j = 0; j < kTurns; ++j) {
-        const int i    = j * 256 + threadIdx.x;
-        const float4 g = quad(static_cast<const B*>(norm), i);
+    for (int j = 0; j < turns; ++j) {
+        const int i    = j * T + threadIdx.x;
+        const float4 g = quad(static_cast<const B*>(read.norm), i);
         y[i]           = {pack(z[j].x * inv * g.x, z[j].y * inv * g.y),
                           pack(z[j].z * inv * g.z, z[j].w * inv * g.w)};
     }
 }
 
-__global__ void write_kernel(float* r, Weight write, Weight retain, const B* update,
-                             const B* extra) {
-    const int s   = blockIdx.y;
-    const float a = 1.f - 0.1f * sigmoid(-get(retain, s)), b = 2.f * sigmoid(get(write, s));
+// Block t: token t's three streams, written when Writes, then read `Reads` times (connect()).
+template <bool Writes, int Reads>
+__global__ void __launch_bounds__(256)
+    connect_kernel(float* r, Weight write, Weight retain, const B* update, const B* extra,
+                   Read first, Read second) {
+    constexpr int T = 256, turns = kTurns;
     const std::int64_t pos = std::int64_t(blockIdx.x) * hidden;
-    auto* to               = reinterpret_cast<float4*>(r + 3 * pos + s * hidden);
+    auto* at               = reinterpret_cast<float4*>(r + 3 * pos) + threadIdx.x;
+    float4 v[3][turns];
 #pragma unroll
-    for (int j = 0; j < kTurns; ++j) {
-        const int i = j * 256 + threadIdx.x;
-        float4 x    = quad(update + pos, i);
-        if (extra) {
-            const float4 e = quad(extra + pos, i);
-            x.x += e.x, x.y += e.y, x.z += e.z, x.w += e.w;
-        }
-        const float4 v = to[i];
-        to[i] = {a * v.x + b * x.x, a * v.y + b * x.y, a * v.z + b * x.z, a * v.w + b * x.w};
+    for (int s = 0; s < 3; ++s) {
+#pragma unroll
+        for (int j = 0; j < turns; ++j) { v[s][j] = at[(s * turns + j) * T]; }
     }
+    if constexpr (Writes) {
+        float4 x[turns];
+#pragma unroll
+        for (int j = 0; j < turns; ++j) {
+            const int i = j * T + threadIdx.x;
+            x[j]        = quad(update + pos, i);
+            if (extra) {
+                const float4 e = quad(extra + pos, i);
+                x[j].x += e.x, x[j].y += e.y, x[j].z += e.z, x[j].w += e.w;
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            const float a = 1.f - 0.1f * sigmoid(-get(retain, s)), b = 2.f * sigmoid(get(write, s));
+#pragma unroll
+            for (int j = 0; j < turns; ++j) {
+                // a·u rounds first and b·x fuses into it, whichever product the compiler would
+                // fuse.
+                const float4 u = v[s][j];
+                v[s][j] = {__fmaf_rn(b, x[j].x, __fmul_rn(a, u.x)),
+                           __fmaf_rn(b, x[j].y, __fmul_rn(a, u.y)),
+                           __fmaf_rn(b, x[j].z, __fmul_rn(a, u.z)),
+                           __fmaf_rn(b, x[j].w, __fmul_rn(a, u.w))};
+                at[(s * turns + j) * T] = v[s][j];
+            }
+        }
+    }
+    if constexpr (Reads > 0) { take(first, v, pos); }
+    if constexpr (Reads > 1) { take(second, v, pos); }
 }
 
 __global__ void widen_kernel(const B* from, float* to, int count) {
@@ -654,14 +681,28 @@ void embed(const int* tokens, Weight embedding, float* streams, int n, cudaStrea
     CUDA_CHECK(cudaGetLastError());
 }
 
-void read(const float* streams, Weight logit, Weight norm, B* x, int n, cudaStream_t stream) {
-    read_kernel<<<n, 256, 0, stream>>>(streams, logit, norm, x);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void write(float* streams, const Connection& c, const B* update, const B* extra, int n,
-           cudaStream_t stream) {
-    write_kernel<<<dim3(n, 3), 256, 0, stream>>>(streams, c.write, c.retention, update, extra);
+void connect(float* streams, const Write& write, std::initializer_list<Read> reads, int n,
+             cudaStream_t stream) {
+    const Read* r       = reads.begin();
+    const Read first    = reads.size() > 0 ? r[0] : Read{};
+    const Read second   = reads.size() > 1 ? r[1] : Read{};
+    const Connection* c = write.connection;
+    if (reads.size() > 2 || (c && !write.update)) {
+        throw std::invalid_argument("mistral5 connect: a write needs its update, at most two reads");
+    }
+    const auto launch = [&](auto kernel) {
+        kernel<<<n, 256, 0, stream>>>(streams, c ? c->write : nullptr,
+                                             c ? c->retention : nullptr, write.update, write.extra,
+                                             first, second);
+    };
+    switch (reads.size() + (c ? 3 : 0)) {
+    case 1: launch(connect_kernel<false, 1>); break;
+    case 2: launch(connect_kernel<false, 2>); break;
+    case 3: launch(connect_kernel<true, 0>); break;
+    case 4: launch(connect_kernel<true, 1>); break;
+    case 5: launch(connect_kernel<true, 2>); break;
+    default: return;
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
