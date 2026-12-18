@@ -16,34 +16,38 @@ void run(const CpuRowsCall& call) {
         } else if (w + stride < end_ptr) {
             _mm_prefetch(reinterpret_cast<const char*>(w + stride), _MM_HINT_T0);
         }
-        __m256 acc0[C], acc1[C];
-        for (int c = 0; c < C; ++c) {
-            acc0[c] = _mm256_setzero_ps();
-            acc1[c] = _mm256_setzero_ps();
+        // Keep the four 8-lane accumulators and exact tree reduction order of the GPU kernel
+        // so BF16 pre-square rounding in expert_relu2() stays bit-identical to GPU.
+        __m256 acc[C][4];
+        for (auto& lanes : acc) {
+            for (auto& lane : lanes) { lane = _mm256_setzero_ps(); }
         }
         for (int at = 0; at < call.k; at += 32, w += kMxfp4Block) {
             if ((at & 127) == 0 && at + 512 < call.k) {
                 _mm_prefetch(reinterpret_cast<const char*>(w + 272), _MM_HINT_T0);
             }
-            const __m256 s    = _mm256_set1_ps(block_scale(w[0]));
+            const __m256 s    = _mm256_set1_ps(0.5F * block_scale(w[0]));
             const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 1));
             const __m128i lo  = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask));
             const __m128i hi  = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), mask));
-            const __m256 w0   = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo));
-            const __m256 w1   = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8)));
-            const __m256 w2   = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi));
-            const __m256 w3   = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8)));
+            const __m256 w0   = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), s);
+            const __m256 w1   = _mm256_mul_ps(
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), s);
+            const __m256 w2   = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), s);
+            const __m256 w3   = _mm256_mul_ps(
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), s);
             for (int c = 0; c < C; ++c) {
                 const float* x = call.x[c] + at;
-                __m256 d0      = _mm256_mul_ps(w0, _mm256_loadu_ps(x));
-                d0             = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + 8), d0);
-                __m256 d1      = _mm256_mul_ps(w2, _mm256_loadu_ps(x + 16));
-                d1             = _mm256_fmadd_ps(w3, _mm256_loadu_ps(x + 24), d1);
-                acc0[c]        = _mm256_fmadd_ps(s, d0, acc0[c]);
-                acc1[c]        = _mm256_fmadd_ps(s, d1, acc1[c]);
+                acc[c][0]      = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x), acc[c][0]);
+                acc[c][1]      = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + 8), acc[c][1]);
+                acc[c][2]      = _mm256_fmadd_ps(w2, _mm256_loadu_ps(x + 16), acc[c][2]);
+                acc[c][3]      = _mm256_fmadd_ps(w3, _mm256_loadu_ps(x + 24), acc[c][3]);
             }
         }
-        for (int c = 0; c < C; ++c) { sums[c] = 0.5F * tree(acc0[c], acc1[c]); }
+        for (int c = 0; c < C; ++c) {
+            sums[c] =
+                tree(_mm256_add_ps(acc[c][0], acc[c][2]), _mm256_add_ps(acc[c][1], acc[c][3]));
+        }
     });
 }
 
