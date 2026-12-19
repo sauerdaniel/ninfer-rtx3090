@@ -481,7 +481,8 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             // Free memory already excludes the re-packed dense weights. The two prefill
             // banks can lend slots during decode, but are not permanent homes. Allow for
             // allocation rounding, and never subtract the short-context KV loan here.
-            constexpr std::uint64_t kFixed = 4960ULL << 20, kStateBytesPerToken = 5248;
+            // Disjoint workspace arena aliasing reclaimed 152 MiB (scores + top + router + span).
+            constexpr std::uint64_t kFixed = 4808ULL << 20, kStateBytesPerToken = 5248;
             const std::uint64_t after = kFixed + kStateBytesPerToken * max_context +
                                         (mtp ? (64ULL << 20) + 1280ULL * max_context : 0);
             assumed = free > planned + after ? free - planned - after : 0;

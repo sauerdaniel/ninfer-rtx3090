@@ -133,8 +133,13 @@ struct Executor::Impl {
     // A wide call multiplies the head a band of rows at a time, either form, so that a 12-bit head
     // gives the products of the BF16 one.
     static constexpr int kHeadRows = 8192;
-    DeviceBuffer handle_workspace, scratch, logits, tokens, position, streams, indices, scores, top;
-    DeviceBuffer router, weights, branch, routing;
+    struct BufferView {
+        void* p           = nullptr;
+        std::size_t bytes = 0;
+    };
+    DeviceBuffer handle_workspace, workspace_arena, logits, tokens, position, streams, indices;
+    DeviceBuffer weights, branch, routing;
+    BufferView scratch, scores, top, router;
     int index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
@@ -293,20 +298,60 @@ struct Executor::Impl {
         reserve(branch, recurrent_bytes());
         reserve(logits, std::size_t(kMaxLogitRows) * vocab * sizeof(B));
         reserve(position, kSpanChunks * sizeof(int));
-        reserve(router, n * experts * sizeof(float));
         reserve(indices, n * selected * sizeof(int));
         reserve(weights, n * selected * sizeof(float));
+        // Alias strictly non-overlapping per-phase buffers inside one fixed-VA arena so CUDA
+        // Graph addresses stay fixed and reclaimed VRAM becomes decode expert cache slots:
+        //   - common prefix [0, tmp_off): x, y, routed, down
+        //   - MoE wide phase: tmp = intermediate + products [tmp_off, moe_end)
+        //   - GDP mixer phase: d.{q..out} + span/TC-WY workspace [tmp_off, gdp_end)
+        //   - Attention mixer phase: a.{q..out} + results, then scores + top [tmp_off, attn_end)
+        //   - Route phase: router [tmp_off, tmp_off + router_bytes)
+        //     (for narrow forked calls n <= projection_tokens, router and fork_experts' tail
+        //      slice stay strictly disjoint from mixer's a.* and scores/top).
+        const auto align256 = [](std::size_t bytes) {
+            return (bytes + 255) & ~std::size_t(255);
+        };
+        const std::size_t common_prefix = align256(n * (3 * hidden + latent) * sizeof(B));
+        const std::size_t moe_tmp_bytes = align256(n * selected * (width + latent) * sizeof(B));
+        const std::size_t gdp_tmp_bytes =
+            align256(n * (3072 + 9216 + 4608 + 80 + 32 + 1536 + 1536) * sizeof(B)) +
+            align256(kernels::span_workspace_bytes(int(n)));
+        const std::size_t attn_tmp_bytes =
+            align256(n * (4096 + 256 + 256 + 128 + 16 + 512 + 4096) * sizeof(B)) +
+            align256(std::min<std::size_t>(n, kernels::piece_tokens) * kernels::attention_parts *
+                         sizeof(float) +
+                     256);
+        const std::size_t router_bytes = align256(n * experts * sizeof(float));
+        const std::size_t narrow_n     = std::min<std::size_t>(n, kernels::projection_tokens);
+        const std::size_t narrow_router_bytes = align256(narrow_n * experts * sizeof(float));
+        const std::size_t narrow_fork_bytes =
+            align256(narrow_n * (selected * (width + latent) + 2 * latent) * sizeof(B));
+        std::size_t scores_bytes = 0, top_bytes = 0;
         if (options.max_context > index_top) {
             index_rows = kernels::index_rows(options.max_context, n);
-            reserve(scores, index_rows * std::size_t(kernels::index_stride(options.max_context)) *
-                                sizeof(unsigned));
-            reserve(top, n * index_top * sizeof(int));
+            scores_bytes =
+                align256(index_rows * std::size_t(kernels::index_stride(options.max_context)) *
+                         sizeof(unsigned));
+            top_bytes = align256(n * index_top * sizeof(int));
         }
-        // Three independent hidden-width slots, a latent vector and the larger of the
-        // mixer, dense and routed MLP workspaces. Reuse starts at a stream boundary. The mixer
-        // rounds its projections' tokens up to whole spans.
-        reserve(scratch, n * (3 * hidden + latent + selected * (width + latent)) * sizeof(B) +
-                             kernels::span_workspace_bytes(1));
+        const std::size_t router_off = common_prefix;
+        const std::size_t scores_off =
+            common_prefix + align256(std::max(attn_tmp_bytes, narrow_router_bytes));
+        const std::size_t top_off   = scores_off + scores_bytes;
+        const std::size_t top_end   = top_off + top_bytes;
+        const std::size_t arena_len = std::max({common_prefix + moe_tmp_bytes,
+                                                common_prefix + gdp_tmp_bytes, top_end,
+                                                std::max(top_end, router_off + router_bytes) +
+                                                    narrow_fork_bytes});
+        reserve(workspace_arena, arena_len);
+        auto* arena_base = static_cast<std::byte*>(workspace_arena.p);
+        scratch          = {arena_base, arena_len};
+        router           = {arena_base + router_off, router_bytes};
+        if (scores_bytes) {
+            scores = {arena_base + scores_off, scores_bytes};
+            top    = {arena_base + top_off, top_bytes};
+        }
         reserve(routing, kernels::expert_workspace_bytes(int(n)));
         if (m.vision) {
             const std::size_t cells = options.image_cells;
