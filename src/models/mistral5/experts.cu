@@ -315,8 +315,13 @@ __global__ void __launch_bounds__(Tile * 4)
                   const B* __restrict__ x, B* __restrict__ y) {
     constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = 8, kTile = Tile;
     constexpr int kThreads = kTile * 4, kTogether = 2;
-    static_assert(kSteps % kAhead == 0 && N % kTile == 0 && kThreads >= 32);
+    // A row's kAhead blocks: kWords eight-byte words, at kRowPitch bytes a row in shared memory (36
+    // words: the eight rows' four quarters read 32 different banks).
+    constexpr int kWords = kAhead * kBlock / 8, kRowPitch = 144, kLoads = (8 * kWords + 31) / 32;
+    static_assert(kSteps % kAhead == 0 && N % kTile == 0 && kThreads >= 32 && kTile % 8 == 0 &&
+                  kAhead * kBlock % 8 == 0 && kStride % 8 == 0 && kWords * 8 <= kRowPitch);
     __shared__ __align__(16) B xs[kTogether][K];
+    __shared__ __align__(16) unsigned char staged[kTile / 8][8 * kRowPitch];
     __shared__ int list[grouped_pairs], members;
     const int tid = threadIdx.x, pair = blockIdx.y, pairs = int(gridDim.y), e = ids[pair];
     if (e < 0) { return; }
@@ -335,10 +340,36 @@ __global__ void __launch_bounds__(Tile * 4)
         if (!tid) { members = c; }
     }
     __syncthreads();
+    const int warp = tid >> 5, lane = tid & 31, own = (tid >> 2) & 7;
     const int row = blockIdx.x * kTile + (tid >> 2), quarter = tid & 3;
     const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                           : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
-    w += row * kStride;
+    w += std::int64_t(row - own) * kStride; // the warp's first row
+    // A lane's words of the warp's kAhead blocks: word t = 32 j + lane of the rows' 8 kWords.
+    int source[kLoads], target[kLoads];
+#pragma unroll
+    for (int j = 0; j < kLoads; ++j) {
+        const int t = 32 * j + lane, r = t / kWords, word = t % kWords;
+        source[j]   = t < 8 * kWords ? r * kStride + 8 * word : -1;
+        target[j]   = r * kRowPitch + 8 * word;
+    }
+    unsigned char* tile = staged[warp];
+    uint2 next[kLoads];
+    const auto fetch = [&](int first) {
+#pragma unroll
+        for (int j = 0; j < kLoads; ++j) {
+            if (source[j] >= 0) {
+                next[j] = __ldcs(reinterpret_cast<const uint2*>(w + source[j] + first * kBlock));
+            }
+        }
+    };
+    const auto stash = [&] {
+#pragma unroll
+        for (int j = 0; j < kLoads; ++j) {
+            if (source[j] >= 0) { *reinterpret_cast<uint2*>(tile + target[j]) = next[j]; }
+        }
+    };
+    fetch(0);
     for (int done = 0; done < members; done += kTogether) {
         const int now = min(kTogether, members - done);
         for (int g = 0; g < now; ++g) {
@@ -349,20 +380,22 @@ __global__ void __launch_bounds__(Tile * 4)
         __syncthreads();
         float acc[kTogether][2][4] = {};
         for (int first = 0; first < kSteps; first += kAhead) {
-            unsigned low[kAhead], high[kAhead], scale[kAhead];
-#pragma unroll
-            for (int i = 0; i < kAhead; ++i) {
-                const auto* block = w + (first + i) * kBlock;
-                const auto at     = reinterpret_cast<std::uintptr_t>(block + 1 + 4 * quarter);
-                low[i]            = __ldcs(reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3)));
-                high[i]           = __ldcs(reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3)));
-                scale[i]          = __ldcs(block);
+            stash();
+            __syncwarp();
+            // The next blocks: this pass's, else the next pairs' first ones.
+            if (first + kAhead < kSteps) {
+                fetch(first + kAhead);
+            } else if (done + kTogether < members) {
+                fetch(0);
             }
+            const unsigned char* mine = tile + own * kRowPitch;
 #pragma unroll
             for (int i = 0; i < kAhead; ++i) {
-                const auto at        = reinterpret_cast<std::uintptr_t>(w + (first + i) * kBlock + 1);
-                const unsigned codes = __funnelshift_rc(low[i], high[i], 8 * (unsigned(at) & 3));
-                const float s        = block_scale(scale[i]);
+                const int at         = i * kBlock + 1 + 4 * quarter;
+                const unsigned low   = *reinterpret_cast<const unsigned*>(mine + (at & ~3));
+                const unsigned high  = *reinterpret_cast<const unsigned*>(mine + ((at + 3) & ~3));
+                const unsigned codes = __funnelshift_rc(low, high, 8 * unsigned(at & 3));
+                const float s        = block_scale(mine[i * kBlock]);
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
                     unsigned a, b;
@@ -384,6 +417,7 @@ __global__ void __launch_bounds__(Tile * 4)
                     }
                 }
             }
+            __syncwarp(); // the next blocks replace these
         }
 #pragma unroll
         for (int g = 0; g < kTogether; ++g) {
