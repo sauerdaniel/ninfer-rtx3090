@@ -49,14 +49,14 @@ borrowing). See the commit messages for details.
 Measured on the target profile against the validated baseline
 (`cdf2cee47` + selected delivery/profile commits):
 
-| Metric | Baseline | Current `main` | Delta |
+| Metric | Baseline | Current `main` | Time change |
 |---|---:|---:|---:|
-| Cold prefill 4K | 1.198 s | 1.065 s | +11.1% |
-| Cold prefill 32K | 8.104 s | 7.309 s | +9.8% |
-| Cold prefill 64K | 16.188 s | 14.887 s | +8.0% |
-| Cold prefill 128K | 33.384 s | 30.729 s | +8.0% |
-| Cold prefill 262K | 68.252 s | 62.873 s | +7.9% |
-| Cold prefill 399K | 109.663 s | 101.481 s | +7.5% |
+| Cold prefill 4K | 1.198 s | 1.065 s | -11.1% |
+| Cold prefill 32K | 8.104 s | 7.309 s | -9.8% |
+| Cold prefill 64K | 16.188 s | 14.887 s | -8.0% |
+| Cold prefill 128K | 33.384 s | 30.729 s | -8.0% |
+| Cold prefill 262K | 68.252 s | 62.873 s | -7.9% |
+| Cold prefill 399K | 109.663 s | 101.481 s | -7.5% |
 | Warm decode 4K | 120.4–121.4 tok/s | 120.9–121.3 tok/s | parity |
 | Warm decode 64K | 114.7–115.2 tok/s | 114.4–116.5 tok/s | parity |
 | Warm decode 128K | 111.9–112.5 tok/s | 111.5–111.8 tok/s | parity |
