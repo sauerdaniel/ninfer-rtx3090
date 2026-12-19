@@ -137,10 +137,23 @@ struct Executor::Impl {
         void* p           = nullptr;
         std::size_t bytes = 0;
     };
+    struct ArenaLayout {
+        std::size_t len          = 0;
+        std::size_t router_off   = 0, router_bytes = 0;
+        std::size_t scores_off   = 0, scores_bytes = 0;
+        std::size_t top_off      = 0, top_bytes    = 0;
+    };
     DeviceBuffer handle_workspace, workspace_arena, logits, tokens, position, streams, indices;
     DeviceBuffer weights, branch, routing;
     BufferView scratch, scores, top, router;
     int index_rows = 0;
+    // The workspace and residual rows of kept_tokens stay reserved; a wider prompt span borrows
+    // the extra residual rows and, when its chunk exceeds kept_tokens, its workspace from the
+    // elastic expert cache for the call and returns them before decoding.
+    static constexpr std::uint32_t kKeptTokens = 2048;
+    std::uint32_t kept_tokens                  = 0;
+    bool borrows                               = false;
+    float* span_rows                           = nullptr;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
     // Expert parallelism: device r serves experts [ranges[r].first, ranges[r].second) of every MoE
@@ -211,6 +224,59 @@ struct Executor::Impl {
 
     using Parts = std::span<const Part>;
 
+    // The fixed-VA arena geometry for a prompt chunk of `tokens` tokens: disjoint per-phase views
+    // (x/y/routed/down, MoE tmp, GDP tmp, attention tmp, scores/top and router).
+    ArenaLayout arena_layout(std::uint32_t tokens) const {
+        const auto align256 = [](std::size_t bytes) {
+            return (bytes + 255) & ~std::size_t(255);
+        };
+        const std::size_t n             = tokens;
+        const std::size_t common_prefix = align256(n * (3 * hidden + latent) * sizeof(B));
+        const std::size_t moe_tmp_bytes = align256(n * selected * (width + latent) * sizeof(B));
+        const std::size_t gdp_tmp_bytes =
+            align256(n * (3072 + 9216 + 4608 + 80 + 32 + 1536 + 1536) * sizeof(B)) +
+            align256(kernels::span_workspace_bytes(int(n)));
+        const std::size_t attn_tmp_bytes =
+            align256(n * (4096 + 256 + 256 + 128 + 16 + 512 + 4096) * sizeof(B)) +
+            align256(std::min<std::size_t>(n, kernels::piece_tokens) * kernels::attention_parts *
+                         sizeof(float) +
+                     256);
+        const std::size_t router_bytes = align256(n * experts * sizeof(float));
+        const std::size_t narrow_n     = std::min<std::size_t>(n, kernels::projection_tokens);
+        const std::size_t narrow_router_bytes = align256(narrow_n * experts * sizeof(float));
+        const std::size_t narrow_fork_bytes =
+            align256(narrow_n * (selected * (width + latent) + 2 * latent) * sizeof(B));
+        std::size_t scores_bytes = 0, top_bytes = 0;
+        if (options.max_context > index_top) {
+            const int rows = kernels::index_rows(options.max_context, int(n));
+            scores_bytes = align256(rows * std::size_t(kernels::index_stride(options.max_context)) *
+                                    sizeof(unsigned));
+            top_bytes = align256(n * index_top * sizeof(int));
+        }
+        ArenaLayout out;
+        out.router_off   = common_prefix;
+        out.router_bytes = router_bytes;
+        out.scores_off   = common_prefix + align256(std::max(attn_tmp_bytes, narrow_router_bytes));
+        out.scores_bytes = scores_bytes;
+        out.top_off      = out.scores_off + scores_bytes;
+        out.top_bytes    = top_bytes;
+        const std::size_t top_end = out.top_off + top_bytes;
+        out.len = std::max({common_prefix + moe_tmp_bytes, common_prefix + gdp_tmp_bytes, top_end,
+                            std::max(top_end, out.router_off + out.router_bytes) +
+                                narrow_fork_bytes});
+        return out;
+    }
+
+    void set_arena_views(void* base, const ArenaLayout& layout) {
+        auto* bytes  = static_cast<std::byte*>(base);
+        scratch      = {base, layout.len};
+        router       = {bytes + layout.router_off, layout.router_bytes};
+        scores       = layout.scores_bytes ? BufferView{bytes + layout.scores_off, layout.scores_bytes}
+                                           : BufferView{};
+        top          = layout.top_bytes ? BufferView{bytes + layout.top_off, layout.top_bytes}
+                                        : BufferView{};
+    }
+
     std::size_t recurrent_bytes() const {
         return state_stride * model.recurrent + (model.mtp ? hidden * sizeof(B) : 0);
     }
@@ -269,6 +335,8 @@ struct Executor::Impl {
         memory.kv_grows = growing;
         kv_backed       = kv_fixed;
         const std::size_t n    = options.prefill_chunk;
+        kept_tokens = growing ? std::min<std::uint32_t>(std::uint32_t(n), kKeptTokens)
+                              : std::uint32_t(n);
         auto reserve           = [&](DeviceBuffer& block, std::size_t bytes) {
             block = DeviceBuffer(bytes);
             memory.workspace_bytes += bytes;
@@ -309,49 +377,12 @@ struct Executor::Impl {
         //   - Route phase: router [tmp_off, tmp_off + router_bytes)
         //     (for narrow forked calls n <= projection_tokens, router and fork_experts' tail
         //      slice stay strictly disjoint from mixer's a.* and scores/top).
-        const auto align256 = [](std::size_t bytes) {
-            return (bytes + 255) & ~std::size_t(255);
-        };
-        const std::size_t common_prefix = align256(n * (3 * hidden + latent) * sizeof(B));
-        const std::size_t moe_tmp_bytes = align256(n * selected * (width + latent) * sizeof(B));
-        const std::size_t gdp_tmp_bytes =
-            align256(n * (3072 + 9216 + 4608 + 80 + 32 + 1536 + 1536) * sizeof(B)) +
-            align256(kernels::span_workspace_bytes(int(n)));
-        const std::size_t attn_tmp_bytes =
-            align256(n * (4096 + 256 + 256 + 128 + 16 + 512 + 4096) * sizeof(B)) +
-            align256(std::min<std::size_t>(n, kernels::piece_tokens) * kernels::attention_parts *
-                         sizeof(float) +
-                     256);
-        const std::size_t router_bytes = align256(n * experts * sizeof(float));
-        const std::size_t narrow_n     = std::min<std::size_t>(n, kernels::projection_tokens);
-        const std::size_t narrow_router_bytes = align256(narrow_n * experts * sizeof(float));
-        const std::size_t narrow_fork_bytes =
-            align256(narrow_n * (selected * (width + latent) + 2 * latent) * sizeof(B));
-        std::size_t scores_bytes = 0, top_bytes = 0;
-        if (options.max_context > index_top) {
-            index_rows = kernels::index_rows(options.max_context, n);
-            scores_bytes =
-                align256(index_rows * std::size_t(kernels::index_stride(options.max_context)) *
-                         sizeof(unsigned));
-            top_bytes = align256(n * index_top * sizeof(int));
-        }
-        const std::size_t router_off = common_prefix;
-        const std::size_t scores_off =
-            common_prefix + align256(std::max(attn_tmp_bytes, narrow_router_bytes));
-        const std::size_t top_off   = scores_off + scores_bytes;
-        const std::size_t top_end   = top_off + top_bytes;
-        const std::size_t arena_len = std::max({common_prefix + moe_tmp_bytes,
-                                                common_prefix + gdp_tmp_bytes, top_end,
-                                                std::max(top_end, router_off + router_bytes) +
-                                                    narrow_fork_bytes});
-        reserve(workspace_arena, arena_len);
-        auto* arena_base = static_cast<std::byte*>(workspace_arena.p);
-        scratch          = {arena_base, arena_len};
-        router           = {arena_base + router_off, router_bytes};
-        if (scores_bytes) {
-            scores = {arena_base + scores_off, scores_bytes};
-            top    = {arena_base + top_off, top_bytes};
-        }
+        index_rows = options.max_context > index_top
+                         ? kernels::index_rows(options.max_context, int(kept_tokens))
+                         : 0;
+        const auto kept_layout = arena_layout(kept_tokens);
+        reserve(workspace_arena, kept_layout.len);
+        set_arena_views(workspace_arena.p, kept_layout);
         reserve(routing, kernels::expert_workspace_bytes(int(n)));
         if (m.vision) {
             const std::size_t cells = options.image_cells;
@@ -394,8 +425,9 @@ struct Executor::Impl {
             const std::int64_t span = span_tokens > n ? layer_values() : 0;
             reserve(words, std::max({m.coded_values, band, span}) * sizeof(B));
         }
+        borrows = growing && (span_tokens > n || kept_tokens < n);
         reserve(tokens, span_tokens * sizeof(int));
-        reserve(streams, span_tokens * span_row);
+        reserve(streams, (borrows ? kept_tokens : span_tokens) * span_row);
         if (!ranges.empty()) {
             reserve(pack, input_bytes(int(n)));
             reserve(local, n * selected * sizeof(int));
@@ -417,12 +449,17 @@ struct Executor::Impl {
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
             const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
-            if (unbacked() + keep > free) {
+            const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
+            const std::uint64_t lent =
+                borrows ? borrowed_bytes(span_tokens) + 2 * expert_slot() * held : 0;
+            if (unbacked() + keep + lent > free) {
                 throw DeviceMemoryExhausted(
                     "Mistral 5 Nano: " + std::to_string(unbacked() >> 20) +
-                    " MiB of attention caches and " + std::to_string(keep >> 20) +
-                    " MiB kept free need more than the " + std::to_string(free >> 20) +
-                    " MiB free beside the workspace; lower --max-concurrency or --max-context");
+                    " MiB of attention caches, " + std::to_string(keep >> 20) +
+                    " MiB kept free and " + std::to_string(lent >> 20) +
+                    " MiB borrowed for prompt spans need more than the " +
+                    std::to_string(free >> 20) +
+                    " MiB free beside the workspace; lower --prefill-chunk, --max-concurrency or --max-context");
             }
         }
         if (!m.banks.empty()) {
@@ -696,6 +733,35 @@ struct Executor::Impl {
             most = std::max(most, sum);
         }
         return most;
+    }
+
+    // Three residual-row and workspace helpers for prompt spans wider than kept_tokens.
+    std::size_t borrowed_bytes(std::uint32_t n) const {
+        const std::uint32_t chunk = std::min(n, options.prefill_chunk);
+        return std::size_t(n) * span_row +
+               (chunk > kept_tokens ? arena_layout(chunk).len : 0);
+    }
+
+    DeviceBuffer borrow(std::uint32_t n) {
+        const std::size_t bytes = borrowed_bytes(n);
+        const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
+        const std::size_t need   = bytes + std::size_t(keep);
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        while (free < need &&
+               delivery->shrink_cache(std::max<std::uint64_t>(need - free, std::size_t(64) << 20)) !=
+                   0) {
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        }
+        if (free >= need) {
+            try {
+                return DeviceBuffer(bytes);
+            } catch (const DeviceMemoryExhausted&) {
+                (void)cudaGetLastError();
+            }
+        }
+        delivery->grow_cache();
+        return {};
     }
 
     // With device experts, coded matrices take spans of up to kSpanChunks chunks layer by layer,
@@ -1315,7 +1381,7 @@ struct Executor::Impl {
     // Images arrive one chunk at a time (inject()).
     void run(Parts parts, int n, int limit, int rows, int first) {
         const int chunk = std::min(n, int(options.prefill_chunk));
-        auto* residual  = static_cast<float*>(streams.p);
+        auto* residual  = span_rows ? span_rows : static_cast<float*>(streams.p);
         auto* ids       = static_cast<int*>(tokens.p);
         auto* at        = static_cast<int*>(position.p);
         auto* x         = static_cast<B*>(scratch.p);
@@ -1433,7 +1499,8 @@ struct Executor::Impl {
     // about 0.15 s. With host or disk experts only the products run here, not the experts'
     // transfer.
     void load_prompt_kernels() {
-        const int n = int(std::min(options.prefill_chunk, options.max_context - 1));
+        const int n = int(std::min(std::uint32_t(options.prefill_chunk),
+                                   std::min<std::uint32_t>(kept_tokens, options.max_context - 1)));
         if (!delivery) {
             const int from = std::min(int(options.max_context) - n, 2 * index_top);
             CUDA_CHECK(cudaMemsetAsync(tokens.p, 0, n * sizeof(int), stream));
@@ -1472,23 +1539,61 @@ struct Executor::Impl {
             throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
         }
         back(seq, seq.position + std::uint32_t(input.size()));
-        CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
-                                   cudaMemcpyHostToDevice, stream));
-        std::array<int, kSpanChunks> at{};
-        for (std::uint32_t i = 0; i < kSpanChunks; ++i) {
-            at[i] = int(seq.position + i * options.prefill_chunk);
+        DeviceBuffer borrowed;
+        const BufferView saved_scratch = scratch, saved_router = router;
+        const BufferView saved_scores = scores, saved_top = top;
+        const float* saved_span_rows = span_rows;
+        if (borrows && input.size() > kept_tokens) {
+            borrowed = borrow(std::uint32_t(input.size()));
+            if (!borrowed.p) {
+                throw DeviceMemoryExhausted(
+                    "Mistral 5 Nano: no device memory left for the workspace of a prompt span; "
+                    "lower --prefill-chunk");
+            }
+            const std::uint32_t chunk =
+                std::min<std::uint32_t>(std::uint32_t(input.size()), options.prefill_chunk);
+            if (chunk > kept_tokens) {
+                set_arena_views(static_cast<std::byte*>(borrowed.p) +
+                                    std::size_t(input.size()) * span_row,
+                                arena_layout(chunk));
+            }
+            span_rows = static_cast<float*>(borrowed.p);
         }
-        CUDA_CHECK(
-            cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
-        const int n = int(input.size());
-        if (slot == 0 && !first && rows == input.size() && input.size() <= graphs.size() &&
-            (n == 1 || verifies) && seq.next_image == seq.items.size()) {
-            graphs[n - 1].launch(stream);
-        } else {
-            run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
-                int(seq.position) + n, int(rows), int(first));
+        const auto restore = [&] {
+            span_rows = const_cast<float*>(saved_span_rows);
+            scratch = saved_scratch;
+            router = saved_router;
+            scores = saved_scores;
+            top = saved_top;
+            if (borrowed.p) {
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                borrowed = DeviceBuffer();
+                delivery->grow_cache();
+            }
+        };
+        try {
+            CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
+                                       cudaMemcpyHostToDevice, stream));
+            std::array<int, kSpanChunks> at{};
+            for (std::uint32_t i = 0; i < kSpanChunks; ++i) {
+                at[i] = int(seq.position + i * options.prefill_chunk);
+            }
+            CUDA_CHECK(
+                cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
+            const int n = int(input.size());
+            if (slot == 0 && !first && rows == input.size() && input.size() <= graphs.size() &&
+                (n == 1 || verifies) && seq.next_image == seq.items.size()) {
+                graphs[n - 1].launch(stream);
+            } else {
+                run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
+                    int(seq.position) + n, int(rows), int(first));
+            }
+            seq.position += std::uint32_t(input.size());
+        } catch (...) {
+            restore();
+            throw;
         }
-        seq.position += std::uint32_t(input.size());
+        restore();
     }
 
     // A few tokens of each of several sequences, all with their logits, in calls of up to
