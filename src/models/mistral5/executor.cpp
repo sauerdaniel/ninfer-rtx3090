@@ -383,7 +383,7 @@ struct Executor::Impl {
         }
         if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
         if (ahead && !ahead->active()) { ahead.reset(); }
-        if (m.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
+        if (n >= 64) { // fork_experts() needs room in `scratch`; route() stays on the main stream
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
         }
         if (options.expert_parallel) { plan_ranges(); }
@@ -1115,6 +1115,27 @@ struct Executor::Impl {
         linear(l.down, tmp, y, hidden, dim, n);
     }
 
+    // The delivery's products are ready: add CPU rows and peer rows, combine them and expand on
+    // the calling stream. In a forked call this is after join_experts(), not on the side stream.
+    void finish_delivery(const Layer& l, B* sum, B* routed, B* products, int n) {
+        const auto* share = static_cast<const float*>(weights.p);
+        const auto* ids   = static_cast<const int*>(indices.p);
+        if (call.cpu) {
+            kernels::take_rows(call.products, products, call.cached_ids, call.missing_ids,
+                               call.cpu, n, stream);
+        }
+        if (!ranges.empty()) {
+            const auto parts =
+                exchange->collect(std::size_t(n) * selected * latent * sizeof(B), slot, stream);
+            for (std::size_t r = 1; r < peers.size(); ++r) {
+                kernels::gather_rows(static_cast<const B*>(parts[r - 1]), products, ids,
+                                     int(ranges[r].first), int(ranges[r].second), n, stream);
+            }
+        }
+        kernels::combine(l, products, share, sum, n, stream);
+        linear(l.expand, sum, routed, hidden, latent, n);
+    }
+
     // The routed experts after route(): `sum` takes their latent sum.
     void routed_experts(const Layer& l, const B* down, B* sum, B* routed, B* tmp, int n) {
         const auto* share = static_cast<const float*>(weights.p);
@@ -1122,47 +1143,62 @@ struct Executor::Impl {
         B* products       = tmp + n * selected * width;
         if (!delivery) {
             kernels::moe(l, nullptr, ids, share, down, tmp, products, sum, routing.p, n, stream);
-        } else {
-            // A narrow call's experts at hand run while the others arrive or the CPU computes them.
-            held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
-                          ranges.empty() ? ids : static_cast<const int*>(local.p), down, tmp,
-                          products, routing.p, n, stream);
-            if (call.cpu) {
-                kernels::take_rows(call.products, products, call.cached_ids, call.missing_ids,
-                                   call.cpu, n, stream);
-            }
-            if (!ranges.empty()) {
-                const auto parts =
-                    exchange->collect(std::size_t(n) * selected * latent * sizeof(B), slot, stream);
-                for (std::size_t r = 1; r < peers.size(); ++r) {
-                    kernels::gather_rows(static_cast<const B*>(parts[r - 1]), products, ids,
-                                         int(ranges[r].first), int(ranges[r].second), n, stream);
-                }
-            }
-            kernels::combine(l, products, share, sum, n, stream);
+            linear(l.expand, sum, routed, hidden, latent, n);
+            return;
         }
-        linear(l.expand, sum, routed, hidden, latent, n);
+        // A narrow call's experts at hand run while the others arrive or the CPU computes them.
+        held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
+                      ranges.empty() ? ids : static_cast<const int*>(local.p), down, tmp,
+                      products, routing.p, n, stream);
+        finish_delivery(l, sum, routed, products, n);
     }
 
-    // The routed branch of a narrow call, from its input `routed`: on the side stream, beside the
-    // layer's mixer and shared MLP, until join(). Both read the layer's input and neither reads the
-    // other. Its buffers lie at the end of `scratch`, past what the others take of a narrow call.
+    struct ForkBuffers {
+        B *down, *sum, *tmp, *products;
+    };
+
+    // The fork's buffers lie at the end of `scratch`, past what the mixer takes of a narrow call.
+    ForkBuffers fork_buffers(int n) const {
+        B* end = static_cast<B*>(scratch.p) + scratch.bytes / sizeof(B) / 16 * 16;
+        B* tmp = end - n * selected * (width + latent);
+        B* sum = tmp - n * latent;
+        return {sum - n * latent, sum, tmp, tmp + n * selected * width};
+    }
+
+    // Route and its delivery doorbell run on the main stream before the mixer fills every SM.
+    // Only the local held products fork to the side stream; their consumers rejoin below. With
+    // device-resident experts and no delivery, the original whole branched call is unchanged.
     void fork_experts(const Layer& l, B* routed, int n) {
-        B* end  = static_cast<B*>(scratch.p) + scratch.bytes / sizeof(B) / 16 * 16;
-        B* tmp  = end - n * selected * (width + latent);
-        B* sum  = tmp - n * latent;
-        B* down = sum - n * latent;
+        const auto b = fork_buffers(n);
+        if (!delivery) {
+            CUDA_CHECK(cudaEventRecord(forked.event, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
+            std::swap(stream, side.stream);
+            route(l, routed, b.down, n);
+            routed_experts(l, b.down, b.sum, routed, b.tmp, n);
+            std::swap(stream, side.stream);
+            return;
+        }
+        route(l, routed, b.down, n);
         CUDA_CHECK(cudaEventRecord(forked.event, stream));
         CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
         std::swap(stream, side.stream);
-        route(l, routed, down, n);
-        routed_experts(l, down, sum, routed, tmp, n);
+        const auto* ids = static_cast<const int*>(indices.p);
+        held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
+                      ranges.empty() ? ids : static_cast<const int*>(local.p), b.down, b.tmp,
+                      b.products, routing.p, n, stream);
         std::swap(stream, side.stream);
     }
 
     void join_experts() {
         CUDA_CHECK(cudaEventRecord(joined.event, side.stream));
         CUDA_CHECK(cudaStreamWaitEvent(stream, joined.event, 0));
+    }
+
+    void finish_forked_experts(const Layer& l, B* routed, int n) {
+        if (!delivery) { return; }
+        const auto b = fork_buffers(n);
+        finish_delivery(l, b.sum, routed, b.products, n);
     }
 
     // Their projections must not take cuBLAS, whose handle runs on one stream.
@@ -1227,6 +1263,7 @@ struct Executor::Impl {
         feed_forward(l, x, y, tmp, 1);
         if (forked) {
             join_experts();
+            finish_forked_experts(l, routed, 1);
         } else {
             routed_experts(l, down, x, routed, tmp, 1);
         }
@@ -1337,6 +1374,7 @@ struct Executor::Impl {
                 if (l.bank >= 0) {
                     if (forked) {
                         join_experts();
+                        finish_forked_experts(l, routed, n);
                     } else {
                         routed_experts(l, down, x, routed, tmp, n);
                     }
