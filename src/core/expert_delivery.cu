@@ -1871,8 +1871,11 @@ struct ExpertDelivery::Impl {
         if (wide && previous_wide && previous_layer >= 0 && previous_layer != std::int64_t(li)) {
             layers[std::size_t(previous_layer)].successor = std::int64_t(li);
         }
-        // The bank filled ahead is this call's, or any other layer's call may take it.
-        if (!wide || previous_layer != std::int64_t(li)) { leave_ahead(delta); }
+        // A short final chunk may route fewer than half the experts. It still has the
+        // preceding wide call's bank, and that call reset quiet_passes, so neither bank
+        // can be lent here. Keep filling the other bank after serving this chunk.
+        const bool tail_chunk = previous_wide && call_bank >= 0 && !(request.flags & kCpuCall);
+        if (previous_layer != std::int64_t(li) || (!wide && !tail_chunk)) { leave_ahead(delta); }
         previous_layer = std::int64_t(li);
         previous_wide  = wide;
         const bool new_pass = !wide && last_narrow >= 0 && std::int64_t(li) < last_narrow;
@@ -2025,8 +2028,9 @@ struct ExpertDelivery::Impl {
         const auto started = std::chrono::steady_clock::now();
         ExpertDeliveryStats delta;
         if (!call_wide) {
-            if (queued.empty()) { return; }
+            if (queued.empty() && ahead.bank < 0) { return; }
             issue_rounds(delta);
+            if (ahead.bank >= 0) { fill_ahead(served, delta); }
             delta.service_seconds = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - started).count();
             add(delta);

@@ -440,13 +440,24 @@ int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path&
     span();
     delivery.drain();
     const auto after = delivery.stats();
+    // A smaller final chunk still reads layer 0's bank. The handoff of the
+    // prefetched bank belongs to layer 1, even though the tail routes only five experts.
+    call(0, wide);
+    call(0, narrow);
+    delivery.drain();
+    const auto tail = delivery.stats() - after;
+    call(1, wide);
+    delivery.drain();
+    const auto next = delivery.stats() - after;
     unsigned long long bad = 0, count = 0;
     failures.copy_to_host(&bad, 8);
     visited.copy_to_host(&count, 8);
     const auto delta = after - before;
     const auto prefetched = delta.prefetched_layers;
     const auto reuses     = after.bank_reuses - before.bank_reuses;
-    const bool ok = !bad && count == std::uint64_t(5) * kLayers * kPairs &&
+    const bool ok = !bad && count == std::uint64_t(5 * kLayers + 3) * kPairs &&
+                    tail.prefetched_layers == 1 && tail.ahead_issued == 0 &&
+                    next.ahead_issued == 1 && next.bank_reuses == 5 + kExperts &&
                     delta.ahead_asked + delta.ahead_completed + delta.ahead_empty == 2 * kLayers &&
                     delta.ahead_landed <= delta.ahead_issued && delta.ahead_issued <= delta.ahead_needed &&
                     delta.ahead_needed == prefetched && delta.bank_wait_ns > 0 &&
