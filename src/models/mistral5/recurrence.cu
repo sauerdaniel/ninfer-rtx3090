@@ -2,11 +2,9 @@
 // three Householder updates a token as one scan through the tokens.
 //
 // A token turns a head's state S [value][key] into S <- g S, then three times
-// S <- S + b (v - S k) k^T / |k|. With k' = k / |k|, the r-th update's coefficient
-// c_r = b_r (v_r - g S k'_r - sum_{u<r} c_u k'_u . k'_r) needs the state only through g S k'_r, so
-// record_kernel first finds every token's decay, gates, inverse norms and the inner products of its
-// keys, and scan_kernel takes each row of the state through the tokens with three dot products and
-// one pass of updates a token. All of it is FP32, as the one-token-at-a-time delta_kernel.
+// S <- S + b (v - S k') k'^T with k' = k / |k|. Keep decode's FP32 reduction tree
+// and apply each correction before taking the next dot product. Expanding the dots using
+// precomputed key inner products changes rounding, including which BF16 output is stored.
 #include "models/mistral5/device_math.cuh"
 
 #include "core/device_launch.h"
@@ -71,35 +69,27 @@ __global__ void segment_kernel(B* x, Weight weights, const B* edges, B* past, in
     }
 }
 
-// A token's decay, sigmoid gates and inverse key norms, the inner products of its normalized
-// keys and its query's output factor: warp (token, head), four keys a lane.
+// Decay, gates, inverse key norms and query factor: one warp per (token, head).
 struct Record {
-    float decay, b0, b1, b2, i0, i1, i2, g01, g02, g12, qn, pad;
+    float decay, b0, b1, b2, i0, i1, i2, qn;
 };
-static_assert(sizeof(Record) == 48);
+static_assert(sizeof(Record) == 32);
 
 __global__ void record_kernel(Delta d, Weight a_log, Weight dt, Record* records, int n) {
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
     if (w >= n * heads) { return; }
     const int h = w % heads;
-    float k[3][4], q[4], sums[7] = {};
+    float sums[4] = {};
 #pragma unroll
-    for (int r = 0; r < 3; ++r) {
-        const auto* from = reinterpret_cast<const uint2*>(d.k + (std::int64_t(w) * 3 + r) * key);
-        const uint2 bits = from[lane];
-        const float2 a = pair_of(bits.x), b = pair_of(bits.y);
-        k[r][0] = a.x, k[r][1] = a.y, k[r][2] = b.x, k[r][3] = b.y;
-    }
-    {
-        const uint2 bits = reinterpret_cast<const uint2*>(d.q + std::int64_t(w) * key)[lane];
-        const float2 a = pair_of(bits.x), b = pair_of(bits.y);
-        q[0] = a.x, q[1] = a.y, q[2] = b.x, q[3] = b.y;
-    }
+    for (int i = 0; i < key / 32; ++i) {
+        const int c = 32 * i + lane;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        sums[0] += k[0][i] * k[0][i], sums[1] += k[1][i] * k[1][i], sums[2] += k[2][i] * k[2][i];
-        sums[3] += k[0][i] * k[1][i], sums[4] += k[0][i] * k[2][i], sums[5] += k[1][i] * k[2][i];
-        sums[6] += q[i] * q[i];
+        for (int r = 0; r < 3; ++r) {
+            const float k = get(d.k, (3 * w + r) * key + c);
+            sums[r] += k * k;
+        }
+        const float q = get(d.q, w * key + c);
+        sums[3] += q * q;
     }
 #pragma unroll
     for (float& s : sums) { s = warp_sum(s); }
@@ -109,15 +99,13 @@ __global__ void record_kernel(Delta d, Weight a_log, Weight dt, Record* records,
     r.b0 = sigmoid(get(d.beta, 3 * w)), r.b1 = sigmoid(get(d.beta, 3 * w + 1));
     r.b2 = sigmoid(get(d.beta, 3 * w + 2));
     r.i0 = rsqrtf(sums[0] + 1e-6f), r.i1 = rsqrtf(sums[1] + 1e-6f), r.i2 = rsqrtf(sums[2] + 1e-6f);
-    r.g01 = sums[3] * r.i0 * r.i1, r.g02 = sums[4] * r.i0 * r.i2, r.g12 = sums[5] * r.i1 * r.i2;
-    r.qn = rsqrtf(key * (sums[6] + 1e-6f)), r.pad = 0.f;
+    r.qn = rsqrtf(key * (sums[3] + 1e-6f));
     records[w] = r;
 }
 
-// Block (head, Rows rows of its state): kLanes lanes a row, lane l keeping keys 4 (l + kLanes j)
-// + e. kStage tokens at a time wait in shared memory as FP32 (their keys, query, the block's
-// targets and their record) while the next kStage arrive in registers. A token's output is reduced
-// with the next token's dot products.
+// Block (head, Rows rows of its state): kLanes lanes a row, lane l keeping keys l + kLanes j.
+// kStage tokens at a time wait in shared memory as FP32 (their keys, query, the block's
+// targets and their record) while the next kStage arrive in registers.
 constexpr int kLanes = 8, kStage = 8, kKeys = key / kLanes;
 
 template <int Rows>
@@ -137,12 +125,9 @@ __global__ void __launch_bounds__(Rows* kLanes)
     const int h = blockIdx.x, first = blockIdx.y * Rows, tid = threadIdx.x;
     const int l = tid % kLanes, at = tid / kLanes, row = first + at;
     float s[kKeys];
-    auto* own = reinterpret_cast<float4*>(state + (std::int64_t(h) * value + row) * key);
+    float* own = state + (std::int64_t(h) * value + row) * key + l;
 #pragma unroll
-    for (int j = 0; j < kKeys / 4; ++j) {
-        const float4 f = own[l + kLanes * j];
-        s[4 * j] = f.x, s[4 * j + 1] = f.y, s[4 * j + 2] = f.z, s[4 * j + 3] = f.w;
-    }
+    for (int i = 0; i < kKeys; ++i) { s[i] = own[i * kLanes]; }
     uint4 loads[kLoads];
     const auto fetch = [&](int stage) {
 #pragma unroll
@@ -188,51 +173,34 @@ __global__ void __launch_bounds__(Rows* kLanes)
             reinterpret_cast<float4*>(to)[1] = make_float4(c.x, c.y, e.x, e.y);
         }
     };
-    float o = 0.f, factor = 0.f; // the last token's unreduced output and its factor
-    const auto write = [&](int t) {
-        if (l == 0) {
-            d.out[(std::int64_t(t) * heads + h) * value + row] = __float2bfloat16_rn(o * factor);
-        }
+    // Each lane owns four of delta_kernel's 32 partial sums. The first two
+    // butterfly steps are local, the other three stay within the eight-lane row.
+    const auto dot = [&](const float* x) {
+        float a[4] = {};
+#pragma unroll
+        for (int i = 0; i < kKeys; ++i) { a[i % 4] = fmaf(x[l + kLanes * i], s[i], a[i % 4]); }
+        float sum = (a[0] + a[2]) + (a[1] + a[3]);
+#pragma unroll
+        for (int m = kLanes / 2; m; m >>= 1) { sum += __shfl_xor_sync(0xffffffff, sum, m); }
+        return sum;
     };
     const auto step = [&](const Stage<Rows>& z, int j, int t) {
-        float k0[kKeys], k1[kKeys], k2[kKeys], a0 = 0.f, a1 = 0.f, a2 = 0.f;
-#pragma unroll
-        for (int i = 0; i < kKeys / 4; ++i) {
-            const float4 x = reinterpret_cast<const float4*>(z.k[j][0])[l + kLanes * i];
-            const float4 y = reinterpret_cast<const float4*>(z.k[j][1])[l + kLanes * i];
-            const float4 w = reinterpret_cast<const float4*>(z.k[j][2])[l + kLanes * i];
-            k0[4 * i] = x.x, k0[4 * i + 1] = x.y, k0[4 * i + 2] = x.z, k0[4 * i + 3] = x.w;
-            k1[4 * i] = y.x, k1[4 * i + 1] = y.y, k1[4 * i + 2] = y.z, k1[4 * i + 3] = y.w;
-            k2[4 * i] = w.x, k2[4 * i + 1] = w.y, k2[4 * i + 2] = w.z, k2[4 * i + 3] = w.w;
-        }
-#pragma unroll
-        for (int i = 0; i < kKeys; ++i) {
-            a0 = fmaf(k0[i], s[i], a0), a1 = fmaf(k1[i], s[i], a1), a2 = fmaf(k2[i], s[i], a2);
-        }
-#pragma unroll
-        for (int m = 1; m < kLanes; m *= 2) {
-            a0 += __shfl_xor_sync(0xffffffff, a0, m), a1 += __shfl_xor_sync(0xffffffff, a1, m);
-            a2 += __shfl_xor_sync(0xffffffff, a2, m), o += __shfl_xor_sync(0xffffffff, o, m);
-        }
-        if (t > 0) { write(t - 1); }
         const Record& r = z.record[j];
-        const float d0 = r.decay * a0 * r.i0, d1 = r.decay * a1 * r.i1, d2 = r.decay * a2 * r.i2;
-        const float c0 = r.b0 * (z.v[j][0][at] - d0);
-        const float c1 = r.b1 * (z.v[j][1][at] - fmaf(c0, r.g01, d1));
-        const float c2 = r.b2 * (z.v[j][2][at] - fmaf(c1, r.g12, fmaf(c0, r.g02, d2)));
-        const float e0 = c0 * r.i0, e1 = c1 * r.i1, e2 = c2 * r.i2;
 #pragma unroll
-        for (int i = 0; i < kKeys; ++i) {
-            s[i] = fmaf(e2, k2[i], fmaf(e1, k1[i], fmaf(e0, k0[i], r.decay * s[i])));
-        }
-        o = 0.f;
+        for (float& x : s) { x *= r.decay; }
+        const auto& k = z.k[j];
+        const float inv[3] = {r.i0, r.i1, r.i2}, beta[3] = {r.b0, r.b1, r.b2};
 #pragma unroll
-        for (int i = 0; i < kKeys / 4; ++i) {
-            const float4 x = reinterpret_cast<const float4*>(z.q[j])[l + kLanes * i];
-            o = fmaf(x.x, s[4 * i], o), o = fmaf(x.y, s[4 * i + 1], o);
-            o = fmaf(x.z, s[4 * i + 2], o), o = fmaf(x.w, s[4 * i + 3], o);
+        for (int u = 0; u < 3; ++u) {
+            const float err = z.v[j][u][at] - dot(k[u]) * inv[u];
+            const float scale = beta[u] * err * inv[u];
+#pragma unroll
+            for (int i = 0; i < kKeys; ++i) { s[i] = fmaf(scale, k[u][l + kLanes * i], s[i]); }
         }
-        factor = r.qn;
+        const float out = dot(z.q[j]) * r.qn;
+        if (l == 0) {
+            d.out[(std::int64_t(t) * heads + h) * value + row] = __float2bfloat16_rn(out);
+        }
     };
     fetch(0);
     put(stages[0]);
@@ -246,12 +214,7 @@ __global__ void __launch_bounds__(Rows* kLanes)
         __syncthreads();
     }
 #pragma unroll
-    for (int m = 1; m < kLanes; m *= 2) { o += __shfl_xor_sync(0xffffffff, o, m); }
-    write(n - 1);
-#pragma unroll
-    for (int j = 0; j < kKeys / 4; ++j) {
-        own[l + kLanes * j] = make_float4(s[4 * j], s[4 * j + 1], s[4 * j + 2], s[4 * j + 3]);
-    }
+    for (int i = 0; i < kKeys; ++i) { own[i * kLanes] = s[i]; }
 }
 
 template <int Dim>

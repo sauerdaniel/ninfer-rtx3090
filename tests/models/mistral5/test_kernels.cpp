@@ -119,7 +119,7 @@ void wide(int n, bool fused) {
     }
 }
 
-void recurrent(const std::vector<int>& chunks) {
+void recurrent(const std::vector<int>& chunks, bool compare_decode = false) {
     constexpr int Q = heads * key, K = 3 * Q, V = 3 * heads * value;
     const int n      = std::accumulate(chunks.begin(), chunks.end(), 0);
     const int widest = *std::max_element(chunks.begin(), chunks.end());
@@ -168,6 +168,32 @@ void recurrent(const std::vector<int>& chunks) {
         start += m;
     }
     out.load();
+    if (compare_decode) {
+        // Replay the same raw projections, nonzero history and state through delta_kernel.
+        // FP64 tolerances below allow small differences on either side of a BF16 midpoint.
+        const auto wide_out = out.host;
+        out.device.fill();
+        const auto initial = s.host;
+        s.load();
+        const auto wide_state = s.host;
+        s.host = initial;
+        s.upload();
+        for (auto* x : {&hist, &q, &keys, &v}) { x->upload(); }
+        for (int t = 0; t < n; t += 64) {
+            k::Delta d{q.p() + t * Q, keys.p() + t * K, v.p() + t * V,
+                       b.p() + t * heads * 3, decay.p() + t * heads,
+                       gate.p() + t * heads * value, out.p() + t * heads * value};
+            static_assert(64 < k::span_tokens);
+            k::delta(l, d, hist.p(), s.p(), workspace.p, std::min(64, n - t), {}, nullptr);
+        }
+        out.load();
+        s.load();
+        expect(std::memcmp(out.host.data(), wide_out.data(), out.device.bytes) == 0,
+               "GDP wide/decode BF16 window outputs");
+        expect(std::memcmp(s.host.data(), wide_state.data(), s.device.bytes) == 0,
+               "GDP wide/decode FP32 window carry");
+        return;
+    }
     kept.load();
     const int kept_from = n - int(kept.host.size() / kStride) - 1; // token of the first kept state
     auto conv           = [&](Array<B>& x, Array<B>& w, int dim, int offset, int t, int c) {
@@ -1259,6 +1285,10 @@ int main() {
         }
         draft();
         pixtral();
+        // Each 4096-token scoring window feeds all but the final token, 256 rows at a time.
+        std::vector<int> chunks(16, 256);
+        chunks.back() = 255;
+        recurrent(chunks, true);
         std::cout << "Mistral 5 wide residual, GDP, MoE, DSA, MTP and Pixtral passed\n";
         return 0;
     } catch (const std::exception& e) {
