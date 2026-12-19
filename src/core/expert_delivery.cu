@@ -12,6 +12,7 @@
 #include "core/file_read_pool.h"
 #include "core/growable_region.h"
 #include "core/mapped_host_copy.h"
+#include "core/memcpy_batch.h"
 #include "core/pinned_memory.h"
 #include "core/stream_copy.h"
 #include "core/vmm.h"
@@ -20,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -414,8 +416,17 @@ struct ExpertDelivery::Impl {
     int half = 0;
     std::uint64_t staging_cursor = 0;
     std::vector<FileRead> batch_reads;
-    struct StagedCopy { std::byte* target; const std::uint8_t* source; std::size_t bytes; };
+    struct StagedCopy {
+        void* target;
+        const std::uint8_t* source;
+        std::size_t bytes;
+        const std::uint8_t* device_source = nullptr; // copy-kernel source, when it differs
+    };
     std::vector<StagedCopy> batch_copies;
+    std::vector<void*> batch_dsts;
+    std::vector<const void*> batch_srcs;
+    std::vector<std::size_t> batch_lens;
+    bool batch_copy_ok = true;
     std::unique_ptr<FileReadPool> files; // the artifact's, then a drive mirror's
     std::size_t artifact_files = 0; // with a drive mirror, the artifact's file count
     std::vector<FileRead> striped_reads;
@@ -901,6 +912,33 @@ struct ExpertDelivery::Impl {
                   cudaMemcpyKind kind) {
         transfer(stream, target, source, source, bytes, kind);
     }
+    // One runtime call for a flush's copies. The copy-kernel path and a refused/unsupported batch
+    // use the identical individual transfers, including a distinct device-side host mapping.
+    void transfer_batch(cudaStream_t stream, const std::vector<StagedCopy>& list,
+                        cudaMemcpyKind kind) {
+        if (list.empty()) { return; }
+        if (!copy_kernel && batch_copy_ok) {
+            batch_dsts.clear();
+            batch_srcs.clear();
+            batch_lens.clear();
+            batch_dsts.reserve(list.size());
+            batch_srcs.reserve(list.size());
+            batch_lens.reserve(list.size());
+            for (const auto& copy : list) {
+                batch_dsts.push_back(copy.target);
+                batch_srcs.push_back(copy.source);
+                batch_lens.push_back(copy.bytes);
+            }
+            if (memcpy_batch_async(batch_dsts, batch_srcs, batch_lens, stream)) { return; }
+            batch_copy_ok = false;
+            std::fprintf(stderr,
+                         "expert delivery: batched copies unavailable; using individual copies\n");
+        }
+        for (const auto& copy : list) {
+            transfer(stream, copy.target, copy.source,
+                     copy.device_source ? copy.device_source : copy.source, copy.bytes, kind);
+        }
+    }
     void zero(cudaStream_t stream, void* target, std::size_t bytes) {
         if (auto* queue = queue_of(stream)) {
             queue->queue(target, nullptr, bytes);
@@ -1263,9 +1301,7 @@ struct ExpertDelivery::Impl {
         CUDA_CHECK(ninfer::wait_for_event(copied[half]));
         if (direct) {
             direct->read(direct_reads);
-            for (const auto& copy : batch_copies) {
-                transfer(stream, copy.target, copy.source, copy.bytes, cudaMemcpyDefault);
-            }
+            transfer_batch(stream, batch_copies, cudaMemcpyDefault);
         } else {
             // Copy i takes the bytes of read i, and leaves while the later reads are under way.
             try {
@@ -1334,15 +1370,21 @@ struct ExpertDelivery::Impl {
     }
 
     void flush_pieces(ExpertDeliveryStats& delta, cudaStream_t stream) {
+        std::vector<StagedCopy> pinned;
+        pinned.reserve(pieces.size());
         for (const auto& piece : pieces) {
             if (piece.pinned) {
-                transfer(stream, piece.target, piece.pinned, piece.pinned_device, piece.bytes,
-                         cudaMemcpyHostToDevice);
+                pinned.push_back({piece.target, static_cast<const std::uint8_t*>(piece.pinned),
+                                  static_cast<std::size_t>(piece.bytes),
+                                  static_cast<const std::uint8_t*>(piece.pinned_device)});
             } else {
+                transfer_batch(stream, pinned, cudaMemcpyHostToDevice);
+                pinned.clear();
                 stage(piece, delta, stream);
             }
             delta.copied_bytes += piece.bytes;
         }
+        transfer_batch(stream, pinned, cudaMemcpyHostToDevice);
         flush_reads(stream);
         for (const auto& [target, bytes] : zeroes) { zero(stream, target, bytes); }
         launch(stream); // the CPU's products and file reads that follow overlap the copies
@@ -1558,10 +1600,8 @@ struct ExpertDelivery::Impl {
             } else {
                 read_now(reads);
             }
-            for (const auto& copy : staged_copies) {
-                transfer(rounds, copy.target, copy.source, copy.bytes,
-                         direct ? cudaMemcpyDefault : cudaMemcpyHostToDevice);
-            }
+            transfer_batch(rounds, staged_copies,
+                           direct ? cudaMemcpyDefault : cudaMemcpyHostToDevice);
             record(round_staged, rounds);
         }
         record(done, rounds);
@@ -1624,13 +1664,18 @@ struct ExpertDelivery::Impl {
 
     // Device copies of bank expert e into slot s.
     void promote(std::int32_t s, std::size_t li, std::int32_t e, int bank, ExpertDeliveryStats& delta) {
-        for (std::size_t b = 0; b < layers[li].source.experts[std::size_t(e)].size(); ++b) {
-            const auto bytes = layers[li].source.experts[std::size_t(e)][b].bytes;
-            transfer(copies, slot_blob(s, b), bank_blob(bank, li, e, b), bytes,
-                     cudaMemcpyDeviceToDevice);
+        const auto& expert = layers[li].source.experts[std::size_t(e)];
+        std::vector<StagedCopy> copies_to_make;
+        copies_to_make.reserve(expert.size());
+        for (std::size_t b = 0; b < expert.size(); ++b) {
+            const auto bytes = expert[b].bytes;
+            copies_to_make.push_back({slot_blob(s, b),
+                                      reinterpret_cast<const std::uint8_t*>(bank_blob(bank, li, e, b)),
+                                      static_cast<std::size_t>(bytes)});
             slot_written(s, b, bytes);
             delta.promoted_bytes += bytes;
         }
+        transfer_batch(copies, copies_to_make, cudaMemcpyDeviceToDevice);
         ++delta.admissions;
     }
 
@@ -1724,13 +1769,17 @@ struct ExpertDelivery::Impl {
         }
         if (!direct && !reads.empty() && dma_disk_bytes <= half_bytes) {
             if (timed) { record(copies_begun, copies); }
+            std::vector<StagedCopy> pinned;
+            pinned.reserve(pieces.size());
             for (const auto& piece : pieces) {
                 if (piece.pinned) {
-                    transfer(copies, piece.target, piece.pinned, piece.pinned_device, piece.bytes,
-                             cudaMemcpyHostToDevice);
+                    pinned.push_back({piece.target, static_cast<const std::uint8_t*>(piece.pinned),
+                                      static_cast<std::size_t>(piece.bytes),
+                                      static_cast<const std::uint8_t*>(piece.pinned_device)});
                     delta.copied_bytes += piece.bytes;
                 }
             }
+            transfer_batch(copies, pinned, cudaMemcpyHostToDevice);
             for (const auto& [target, bytes] : zeroes) { zero(copies, target, bytes); }
             const bool have_dma = dma_disk_bytes != 0;
             if (have_dma) {
@@ -1806,14 +1855,19 @@ struct ExpertDelivery::Impl {
         for (int e = 0; e < experts; ++e) {
             if (left(e)) { listed[1 + listed[0]++] = e; }
         }
-        transfer(copies, missing_ids.p, missing, std::size_t(pairs) * 4, cudaMemcpyHostToDevice);
-        transfer(copies, missing_experts, listed, std::size_t(1 + listed[0]) * 4,
-                 cudaMemcpyHostToDevice);
+        std::vector<StagedCopy> result_copies;
+        result_copies.reserve(used != 0 ? 4 : 3);
+        result_copies.push_back({missing_ids.p, reinterpret_cast<const std::uint8_t*>(missing),
+                                 std::size_t(pairs) * 4});
+        result_copies.push_back({missing_experts, reinterpret_cast<const std::uint8_t*>(listed),
+                                 std::size_t(1 + listed[0]) * 4});
         if (used != 0) {
-            transfer(copies, products.p, host_products->data(), used, cudaMemcpyHostToDevice);
+            result_copies.push_back({products.p,
+                                     static_cast<const std::uint8_t*>(host_products->data()), used});
         }
         *flag = 1;
-        transfer(copies, cpu_flag.p, flag, 4, cudaMemcpyHostToDevice);
+        result_copies.push_back({cpu_flag.p, reinterpret_cast<const std::uint8_t*>(flag), 4});
+        transfer_batch(copies, result_copies, cudaMemcpyHostToDevice);
         double work_done = 0;
         for (const auto e : cpu) {
             const int n = int(needed[e] & kCountMask);
