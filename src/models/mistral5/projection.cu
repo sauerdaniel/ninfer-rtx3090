@@ -3,7 +3,6 @@
 #include "models/mistral5/device_math.cuh"
 
 #include "core/device_launch.h"
-#include "ops/common/device_multiprocessors.h"
 #include "ops/hyper_connection/coded_bf16.cuh"
 #include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
 
@@ -15,7 +14,8 @@
 namespace ninfer::models::mistral5::kernels {
 namespace {
 
-constexpr int kRows = 32, kWarpRows = 4, kChunk = 256;
+// A warp's rows, a load's columns (upstream PRs #1018, #1021; n==1 uses project_1_fast_kernel).
+constexpr int kWarpRows = 2, kChunk = 256;
 constexpr int kFastWarps = 4; // 4 warps x 1 row/warp = 4 rows/block for N=1 decode
 // The most input bytes a block stages in shared memory (the limit without an opt-in).
 constexpr std::size_t kStagedBytes = 48 << 10;
@@ -471,12 +471,23 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
     }
 }
 
-// Block b: 32 rows of one matrix, M blocks an SM. Only a call with an MXFP8 part takes the kernel
+// A block's warps: four with the inputs staged, eight without.
+template <bool S>
+constexpr int kWarps = S ? 4 : 8;
+
+int blocks_of(const Parts& parts, int rows) {
+    int blocks = 0;
+    for (int i = 0; i < parts.count; ++i) { blocks += (parts.at[i].rows + rows - 1) / rows; }
+    return blocks;
+}
+
+// Block b: kWarpRows * kWarps<S> rows of one matrix. Only a call with an MXFP8 part takes the kernel
 // with the MXFP8 reader, so that BF16 and 12-bit calls run the code they run without it. A block of
 // rows of one part reads one form, so all its threads reach the staging's barrier (project_rows).
-template <int N, bool Mxfp8, bool S, int M>
-__global__ void __launch_bounds__(256, M)
+template <int N, bool Mxfp8, bool S>
+__global__ void __launch_bounds__(32 * kWarps<S>)
     project_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
+    constexpr int kRows = kWarps<S> * kWarpRows;
     int tile = blockIdx.x, which = 0;
     while (tile >= (parts.at[which].rows + kRows - 1) / kRows) {
         tile -= (parts.at[which++].rows + kRows - 1) / kRows;
@@ -554,40 +565,34 @@ __global__ void __launch_bounds__(kFastWarps * 32)
     }
 }
 
-// Two to four tokens with their inputs staged (S), M blocks an SM.
-template <bool Mxfp8, int M>
-void launch_staged(const Parts& parts, int blocks, bool coded, const B* x, int cols, int n,
-                   std::size_t staged, cudaStream_t stream) {
+// Two to four tokens' inputs that fit in 48 KiB wait in shared memory, read by blocks of four warps
+// (S). One token stays on project_1_fast_kernel (1 row/warp, streaming loads).
+template <bool Mxfp8, bool S>
+void launch_projection_multi(const Parts& parts, bool coded, const B* x, int cols, int n,
+                             std::size_t staged, cudaStream_t stream) {
+    const int blocks = blocks_of(parts, kWarps<S> * kWarpRows), threads = 32 * kWarps<S>;
     if (n == 2 && !coded) { // on Blackwell the kernel for four reads 12-bit words faster
-        project_kernel<2, Mxfp8, true, M><<<blocks, 256, staged, stream>>>(parts, x, cols, n);
-    } else {
-        project_kernel<4, Mxfp8, true, M><<<blocks, 256, staged, stream>>>(parts, x, cols, n);
+        project_kernel<2, Mxfp8, S><<<blocks, threads, staged, stream>>>(parts, x, cols, n);
+    } else if (n <= 4) {
+        project_kernel<4, Mxfp8, S><<<blocks, threads, staged, stream>>>(parts, x, cols, n);
+    } else if constexpr (!S) {
+        project_kernel<8, Mxfp8, false><<<blocks, threads, 0, stream>>>(parts, x, cols, n);
     }
 }
 
-// Two to four tokens' inputs that fit in 48 KiB wait in shared memory; one token's columns weigh
-// too little against the weights to pay for the copy. A grid whose second wave of single blocks
-// would be at most 60% full runs as one wave of two blocks an SM, whose 128 registers a thread
-// spill a few bytes; fuller grids run faster one block an SM (RTX 3090 and Quadro RTX 6000).
 template <bool Mxfp8>
-void launch_projection(const Parts& parts, int blocks, bool coded, const B* x, int cols, int n,
+void launch_projection(const Parts& parts, bool coded, const B* x, int cols, int n,
                        cudaStream_t stream) {
-    const std::size_t staged = std::size_t(n) * cols * sizeof(B);
-    if (n >= 2 && n <= 4 && staged <= kStagedBytes) {
-        const int sms = ops::detail::current_device_multiprocessors(0);
-        if (blocks > sms && 5 * blocks <= 8 * sms) {
-            launch_staged<Mxfp8, 2>(parts, blocks, coded, x, cols, n, staged, stream);
-        } else {
-            launch_staged<Mxfp8, 1>(parts, blocks, coded, x, cols, n, staged, stream);
-        }
-    } else if (n == 1) {
+    if (n == 1) {
+        const int blocks = blocks_of(parts, kFastWarps);
         project_1_fast_kernel<Mxfp8><<<blocks, kFastWarps * 32, 0, stream>>>(parts, x, cols);
-    } else if (n == 2 && !coded) {
-        project_kernel<2, Mxfp8, false, 1><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
-    } else if (n <= 4) {
-        project_kernel<4, Mxfp8, false, 1><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+        return;
+    }
+    const std::size_t staged = std::size_t(n) * cols * sizeof(B);
+    if (n <= 4 && staged <= kStagedBytes) {
+        launch_projection_multi<Mxfp8, true>(parts, coded, x, cols, n, staged, stream);
     } else {
-        project_kernel<8, Mxfp8, false, 1><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+        launch_projection_multi<Mxfp8, false>(parts, coded, x, cols, n, 0, stream);
     }
 }
 
@@ -640,18 +645,16 @@ void project(const Projection* list, int count, const B* x, int cols, int n, cud
     }
     Parts parts;
     parts.count = count;
-    int blocks  = 0;
     bool coded  = false, mxfp8 = false;
     for (int i = 0; i < count; ++i) {
         parts.at[i] = list[i];
-        blocks += (list[i].rows + (n == 1 ? kFastWarps : kRows) - 1) / (n == 1 ? kFastWarps : kRows);
         coded |= list[i].weights.coded;
         mxfp8 |= list[i].weights.is_mxfp8();
     }
     if (mxfp8) {
-        launch_projection<true>(parts, blocks, coded, x, cols, n, stream);
+        launch_projection<true>(parts, coded, x, cols, n, stream);
     } else {
-        launch_projection<false>(parts, blocks, coded, x, cols, n, stream);
+        launch_projection<false>(parts, coded, x, cols, n, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }
