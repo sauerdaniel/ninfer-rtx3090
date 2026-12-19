@@ -443,9 +443,13 @@ int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path&
     unsigned long long bad = 0, count = 0;
     failures.copy_to_host(&bad, 8);
     visited.copy_to_host(&count, 8);
-    const auto prefetched = after.prefetched_layers - before.prefetched_layers;
+    const auto delta = after - before;
+    const auto prefetched = delta.prefetched_layers;
     const auto reuses     = after.bank_reuses - before.bank_reuses;
     const bool ok = !bad && count == std::uint64_t(5) * kLayers * kPairs &&
+                    delta.ahead_asked + delta.ahead_completed + delta.ahead_empty == 2 * kLayers &&
+                    delta.ahead_landed <= delta.ahead_issued && delta.ahead_issued <= delta.ahead_needed &&
+                    delta.ahead_needed == prefetched && delta.bank_wait_ns > 0 &&
                     prefetched == kLayers - 1 && reuses == std::uint64_t(2 * kLayers - 1) * kExperts;
     std::printf("%s span prefetch bad=%llu pairs=%llu prefetched=%llu bank_reuses=%llu %s\n",
                 disk_label(disk), bad, count, (unsigned long long)prefetched,

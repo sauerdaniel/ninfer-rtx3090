@@ -57,6 +57,8 @@ struct ResidencyStatus {
 // decision observations. Consumers derive interval counters by subtracting two snapshots.
 struct RuntimeStats {
     RuntimeHostWorkStats host_work;
+    // Common prefix re-read after restoring a prompt anchor instead of rewinding.
+    std::uint64_t respell_turns = 0, respell_gap_tokens = 0;
     // Actual prompt tokens evaluated by prefill; reused checkpoint-prefix tokens are excluded.
     std::uint64_t computed_prefill_tokens = 0;
     // Tokens committed by decode rounds; the first token emitted by prefill is excluded.

@@ -144,6 +144,11 @@ struct ExpertDeliveryStats {
     std::uint64_t lent_admissions = 0, lent_evictions = 0;
     // Host-to-device expert bytes (misses and prefetches); device copies from a bank into the cache.
     std::uint64_t read_bytes = 0, copied_bytes = 0, promoted_bytes = 0;
+    // Wide bank fills: exits per call, batches per planned layer (landed at handoff).
+    std::uint64_t ahead_asked = 0, ahead_same_layer = 0, ahead_completed = 0, ahead_empty = 0;
+    std::uint64_t ahead_needed = 0, ahead_issued = 0, ahead_landed = 0;
+    // Eager await after prior GPU work finishes; graph replay has no host wait.
+    std::uint64_t bank_wait_ns = 0;
     double service_seconds = 0;
 };
 // Counters accumulated after `start` (startup warm-up work excluded from request statistics).
@@ -166,6 +171,14 @@ struct ExpertDeliveryStats {
     now.read_bytes -= start.read_bytes;
     now.copied_bytes -= start.copied_bytes;
     now.promoted_bytes -= start.promoted_bytes;
+    now.ahead_asked -= start.ahead_asked;
+    now.ahead_same_layer -= start.ahead_same_layer;
+    now.ahead_completed -= start.ahead_completed;
+    now.ahead_empty -= start.ahead_empty;
+    now.ahead_needed -= start.ahead_needed;
+    now.ahead_issued -= start.ahead_issued;
+    now.ahead_landed -= start.ahead_landed;
+    now.bank_wait_ns -= start.bank_wait_ns;
     now.service_seconds -= start.service_seconds;
     return now;
 }
@@ -189,6 +202,14 @@ struct ExpertDeliveryStats {
     a.read_bytes += b.read_bytes;
     a.copied_bytes += b.copied_bytes;
     a.promoted_bytes += b.promoted_bytes;
+    a.ahead_asked += b.ahead_asked;
+    a.ahead_same_layer += b.ahead_same_layer;
+    a.ahead_completed += b.ahead_completed;
+    a.ahead_empty += b.ahead_empty;
+    a.ahead_needed += b.ahead_needed;
+    a.ahead_issued += b.ahead_issued;
+    a.ahead_landed += b.ahead_landed;
+    a.bank_wait_ns += b.bank_wait_ns;
     a.service_seconds += b.service_seconds;
     return a;
 }

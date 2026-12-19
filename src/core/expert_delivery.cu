@@ -316,6 +316,7 @@ struct ExpertDelivery::Impl {
         int bank          = -1;
         std::size_t layer = 0, next = 0;
         std::vector<std::int32_t> experts;
+        std::size_t issued = 0;
         cudaEvent_t landed[2]{};
         int batch = 0;
     };
@@ -427,6 +428,7 @@ struct ExpertDelivery::Impl {
     std::thread service;
     mutable std::mutex mutex;
     std::exception_ptr failure;
+    std::atomic<std::uint64_t> bank_wait_ns{0};
     ExpertDeliveryStats counters;
     ExpertDeliveryMemory allocation;
     bool released = false;
@@ -1870,7 +1872,7 @@ struct ExpertDelivery::Impl {
             layers[std::size_t(previous_layer)].successor = std::int64_t(li);
         }
         // The bank filled ahead is this call's, or any other layer's call may take it.
-        if (!wide || previous_layer != std::int64_t(li)) { leave_ahead(); }
+        if (!wide || previous_layer != std::int64_t(li)) { leave_ahead(delta); }
         previous_layer = std::int64_t(li);
         previous_wide  = wide;
         const bool new_pass = !wide && last_narrow >= 0 && std::int64_t(li) < last_narrow;
@@ -2077,7 +2079,7 @@ struct ExpertDelivery::Impl {
             // be narrow and read its slots.
             const int k = pick_bank(call_bank);
             if (!experts.empty() && !bank_lent[std::size_t(k)]) {
-                leave_ahead();
+                leave_ahead(delta);
                 claim_bank(k, next);
                 std::stable_sort(experts.begin(), experts.end(), [&](std::int32_t a, std::int32_t b) {
                     return tier->count(next, a) > tier->count(next, b);
@@ -2085,6 +2087,7 @@ struct ExpertDelivery::Impl {
                 ahead.bank    = k;
                 ahead.layer   = next;
                 ahead.next    = 0;
+                ahead.issued  = 0;
                 ahead.experts = std::move(experts);
                 ++delta.prefetched_layers;
             }
@@ -2100,37 +2103,67 @@ struct ExpertDelivery::Impl {
     // `served`: a call that finds the bank unfinished waits for two batches at most and brings in
     // only what it routes.
     void fill_ahead(std::uint32_t served, ExpertDeliveryStats& delta) {
-        for (bool first = true; ahead.bank >= 0 && ahead.next < ahead.experts.size();) {
-            const bool asked =
-                stopping.load(std::memory_order_acquire) || handshake->pending(served).has_value();
+        if (ahead.bank < 0 || ahead.next == ahead.experts.size()) {
+            ++delta.ahead_empty;
+            return;
+        }
+        for (bool first = true; ahead.next < ahead.experts.size();) {
+            const auto pending = handshake->pending(served);
+            const bool asked = stopping.load(std::memory_order_acquire) || pending.has_value();
             const auto landed = ahead.landed[ahead.batch];
             const auto status = cudaEventQuery(landed);
-            if (asked && (!first || status == cudaErrorNotReady)) { return; }
+            if (asked && (!first || status == cudaErrorNotReady)) {
+                ++delta.ahead_asked;
+                if (pending && pending->tag == call_layer) { ++delta.ahead_same_layer; }
+                return;
+            }
             if (status == cudaErrorNotReady) {
                 std::this_thread::yield();
                 continue;
             }
             CUDA_CHECK(status);
             if (ahead_queue) { ahead_queue->restart_if_idle(); }
-            const auto& source = layers[ahead.layer].source.experts;
-            std::vector<std::int32_t> batch;
-            for (std::uint64_t bytes = 0; ahead.next < ahead.experts.size() && bytes < kAheadBytes;) {
-                const auto e = ahead.experts[ahead.next++];
-                for (const auto& blob : source[std::size_t(e)]) { bytes += blob.bytes; }
-                batch.push_back(e);
-            }
+            const auto begin = ahead.experts.begin() + ahead.next;
+            ahead.next = batch_end(ahead.next);
+            std::vector<std::int32_t> batch(begin, ahead.experts.begin() + ahead.next);
             std::sort(batch.begin(), batch.end()); // neighbours copy as one piece
             fill_bank(ahead.bank, ahead.layer, batch);
             flush_pieces(delta, ahead_copies);
             record(landed, ahead_copies);
             ahead.batch = 1 - ahead.batch;
+            ++ahead.issued;
             first       = false;
         }
+        ++delta.ahead_completed;
+    }
+
+    std::size_t batch_end(std::size_t at) const {
+        const auto& source = layers[ahead.layer].source.experts;
+        for (std::uint64_t bytes = 0; at < ahead.experts.size() && bytes < kAheadBytes;) {
+            for (const auto& blob : source[std::size_t(ahead.experts[at++])]) { bytes += blob.bytes; }
+        }
+        return at;
     }
 
     // Ends that filling: what follows on `copies` may read and write the bank.
-    void leave_ahead() {
+    void leave_ahead(ExpertDeliveryStats& delta) {
         if (ahead.bank < 0) { return; }
+        // Query newest first: a completed batch implies all earlier ones landed.
+        auto landed = ahead.issued;
+        for (int i = 0; i < 2 && landed; ++i) {
+            const auto status = cudaEventQuery(ahead.landed[(1 - ahead.batch) ^ i]);
+            if (status != cudaErrorNotReady) {
+                CUDA_CHECK(status);
+                break;
+            }
+            --landed;
+        }
+        delta.ahead_landed += landed;
+        delta.ahead_issued += ahead.issued;
+        delta.ahead_needed += ahead.issued;
+        for (auto at = ahead.next; at < ahead.experts.size(); at = batch_end(at)) {
+            ++delta.ahead_needed;
+        }
         ahead.bank = -1;
         CUDA_CHECK(cudaStreamWaitEvent(copies, ahead.landed[1 - ahead.batch], 0));
     }
@@ -2420,7 +2453,8 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
     return call;
 }
 void ExpertDelivery::await(cudaStream_t stream) {
-    impl_->handshake->wait_prepared(stream);
+    const auto ns = impl_->handshake->wait_prepared(stream);
+    if (ns) { impl_->bank_wait_ns.fetch_add(ns, std::memory_order_relaxed); }
     impl_->check();
 }
 const void* const* ExpertDelivery::tables(std::size_t layer) const {
@@ -2539,7 +2573,9 @@ std::uint64_t ExpertDelivery::state_backing_bytes() const noexcept {
 }
 ExpertDeliveryStats ExpertDelivery::stats() const {
     std::lock_guard lock(impl_->mutex);
-    return impl_->counters;
+    auto out = impl_->counters;
+    out.bank_wait_ns = impl_->bank_wait_ns.load(std::memory_order_relaxed);
+    return out;
 }
 ExpertDeliveryMemory ExpertDelivery::memory() const noexcept {
     std::lock_guard lock(impl_->mutex);

@@ -125,7 +125,15 @@ int main() {
     sample.stats.active_captures_completed        = 3;
     sample.stats.pressure_private_owners_demoted  = 2;
     sample.stats.pressure_private_owners_degraded = 2;
+    sample.stats.experts.routes = 16;
+    sample.stats.experts.ahead_landed = 4;
+    sample.stats.experts.bank_wait_ns = 42;
+    sample.stats.respell_gap_tokens = 7;
     const Json stats = Json::parse(make_stats_report(capacity, sample));
+    failures += check(stats.at("experts").at("ahead_landed") == 4 &&
+                          stats.at("experts").at("bank_wait_ns") == 42 &&
+                          stats.at("counters").at("respell_gap_tokens") == 7,
+                      "stats report lost expert or respell counters");
     failures += check(stats.at("object") == "ninfer.stats" &&
                           stats.at("capacity") == report.at("capacity") &&
                           stats.at("requests").at("admitted") == 6 &&

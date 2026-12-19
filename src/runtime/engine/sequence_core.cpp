@@ -1040,6 +1040,7 @@ struct SequenceCore<Instance>::Impl {
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
         // longest prefix the store keeps; what the sequence held goes to the store first.
         std::uint32_t reused = 0;
+        std::uint32_t respell_gap = 0;
         r.departs            = reuse_prefixes && r.reusable ? furthest_departure(r) : 0;
         if (reuse_prefixes && r.reusable) {
             const std::uint32_t live       = prefix_reuse(slot.fed, r);
@@ -1075,6 +1076,7 @@ struct SequenceCore<Instance>::Impl {
                 executor.restore(s, slot.snapshot);
                 slot.fed     = slot.anchor;
                 reused       = anchored;
+                if (departs > anchored) { respell_gap = departs - anchored; }
                 r.reuse_path = slot.anchor_path;
             } else if (live > 0) {
                 reused       = live;
@@ -1115,6 +1117,8 @@ struct SequenceCore<Instance>::Impl {
         {
             std::lock_guard lock(stats_mutex);
             stats.reused_prompt_tokens += reused;
+            stats.respell_turns += respell_gap != 0;
+            stats.respell_gap_tokens += respell_gap;
         }
         if (r.consumer_mode == OutputConsumerMode::Streaming) {
             {
@@ -3191,6 +3195,15 @@ RuntimeStats SequenceCore<Instance>::runtime_stats() const {
     const auto memory = impl_->instance.executor->memory().experts;
     stats.experts.slots = memory.cache_slots + memory.lent_slots;
     stats.experts.transferred_bytes = experts.copied_bytes;
+    stats.experts.prefetched_layers = experts.prefetched_layers;
+    stats.experts.ahead_asked = experts.ahead_asked;
+    stats.experts.ahead_same_layer = experts.ahead_same_layer;
+    stats.experts.ahead_completed = experts.ahead_completed;
+    stats.experts.ahead_empty = experts.ahead_empty;
+    stats.experts.ahead_needed = experts.ahead_needed;
+    stats.experts.ahead_issued = experts.ahead_issued;
+    stats.experts.ahead_landed = experts.ahead_landed;
+    stats.experts.bank_wait_ns = experts.bank_wait_ns;
     return stats;
 }
 

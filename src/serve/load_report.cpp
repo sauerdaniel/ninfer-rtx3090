@@ -111,6 +111,20 @@ std::string make_stats_report(const LoadCapacity& capacity, const LoadSample& sa
             report[block] = std::move(*found);
         }
     }
+    report["counters"]["respell_turns"] = stats.respell_turns;
+    report["counters"]["respell_gap_tokens"] = stats.respell_gap_tokens;
+    if (report.contains("experts")) {
+        auto& e = report["experts"];
+        e["prefetched_layers"] = stats.experts.prefetched_layers;
+        e["ahead_asked"] = stats.experts.ahead_asked;
+        e["ahead_same_layer"] = stats.experts.ahead_same_layer;
+        e["ahead_completed"] = stats.experts.ahead_completed;
+        e["ahead_empty"] = stats.experts.ahead_empty;
+        e["ahead_needed"] = stats.experts.ahead_needed;
+        e["ahead_issued"] = stats.experts.ahead_issued;
+        e["ahead_landed"] = stats.experts.ahead_landed;
+        e["bank_wait_ns"] = stats.experts.bank_wait_ns;
+    }
     Json entries = Json::array();
     for (std::uint32_t i = 0; i < stats.queue_entries; ++i) {
         entries.push_back(Json{{"request_id", stats.queue[i].request_id},

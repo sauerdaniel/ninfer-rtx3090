@@ -183,6 +183,12 @@ struct ExpertResidencyStats {
     std::uint64_t cache_read_bytes     = 0;
     std::uint64_t cache_grown_bytes    = 0;
     std::uint64_t cache_released_bytes = 0;
+    // Wide bank fills: exits per call, batches per planned layer (landed at handoff).
+    std::uint64_t ahead_asked = 0, ahead_same_layer = 0, ahead_completed = 0, ahead_empty = 0;
+    std::uint64_t ahead_needed = 0, ahead_issued = 0, ahead_landed = 0;
+    // Eager await after prior GPU work finishes; graph replay has no host wait.
+    std::uint64_t bank_wait_ns = 0;
+    std::uint64_t prefetched_layers = 0;
 };
 
 } // namespace ninfer

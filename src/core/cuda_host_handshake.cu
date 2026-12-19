@@ -112,18 +112,20 @@ void CudaHostHandshake::publish(std::uint32_t tag, std::uint32_t width, std::uin
     publish_request<<<1, 1, 0, stream>>>(device(), tag, width, flags);
     CUDA_CHECK(cudaGetLastError());
 }
-void CudaHostHandshake::wait_prepared(cudaStream_t stream) {
+std::uint64_t CudaHostHandshake::wait_prepared(cudaStream_t stream) {
     if (!capturing(stream)) {
         // A later first-use kernel can make lazy loading synchronize the CUDA context while
         // holding its driver lock. A running GPU wait would then block both that load and the
         // worker's DMA calls. Eager execution waits on the host; graph capture loads its whole
         // kernel set before any wait runs.
         CUDA_CHECK(ninfer::wait_for_stream(stream));
+        const auto start = steady_ns();
         wait_host(*static_cast<Mailbox*>(host_), false);
-        return;
+        return std::uint64_t(steady_ns() - start);
     }
     wait_phase<<<1, 1, 0, stream>>>(device(), false);
     CUDA_CHECK(cudaGetLastError());
+    return 0;
 }
 void CudaHostHandshake::wait_completed(cudaStream_t stream) {
     if (!capturing(stream)) {
