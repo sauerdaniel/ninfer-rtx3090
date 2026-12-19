@@ -32,6 +32,9 @@ struct Options {
     // empty, to each device's room and bus speed.
     bool expert_parallel{};
     std::vector<double> expert_split;
+    // --fast-prefill (lossy): a prompt's dense products of the text layers' matrices run on the
+    // MMQ integer kernels, Q8_0 weights against Q8_1 inputs.
+    bool fast_prefill{};
 };
 
 struct Memory {
