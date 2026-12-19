@@ -2732,6 +2732,19 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
                 ++locked;
             }
         }
+        // Read-only sanity: the global profile ranking needs no Basalt kLayerSlotWeights table.
+        // Show where its locked and cached slots actually landed, once for this prime/validation.
+        for (std::size_t li = 0; li < p.layers.size(); ++li) {
+            std::size_t locked_here = 0;
+            for (std::size_t e = 0; e < p.layers[li].slot_of.size(); ++e) {
+                if (p.layers[li].slot_of[e] >= 0 &&
+                    p.tier->state(li, std::int32_t(e)) == ExpertTier::State::Pending) {
+                    ++locked_here;
+                }
+            }
+            std::fprintf(stderr, "expert delivery: layer %zu locked %zu cached %u\n", li,
+                         locked_here, p.layers[li].cached);
+        }
         std::fprintf(stderr, "expert delivery: locked %zu of %zu profile experts in the cache\n",
                      locked, placed);
         if (stranded != 0) {
