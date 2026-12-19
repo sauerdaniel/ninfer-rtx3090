@@ -13,6 +13,7 @@
 #include "core/growable_region.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
+#include "core/stream_copy.h"
 #include "core/vmm.h"
 
 #include <algorithm>
@@ -1185,7 +1186,7 @@ struct ExpertDelivery::Impl {
             const int u = layer.next_upload;
             layer.next_upload = 1 - u;
             CUDA_CHECK(ninfer::wait_for_event(layer.uploaded[u]));
-            std::memcpy(layer.upload[u]->data(), layer.mirror->data(), layer.mirror->size());
+            stream_copy(layer.upload[u]->data(), layer.mirror->data(), layer.mirror->size());
             transfer(copies, layer.tables.p, layer.upload[u]->data(), layer.mirror->size(),
                      cudaMemcpyHostToDevice);
             record(layer.uploaded[u], copies);
