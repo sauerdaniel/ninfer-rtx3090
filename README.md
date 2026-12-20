@@ -119,6 +119,18 @@ from ~15.2 GiB to ~14.5 GiB. MTP gates pass: mini quality **13/13**, recall
 zero errors), Pi/OMP/Hermes pass; VRAM peak 23,664–23,666 MiB, host
 `MemAvailable` ≥16.5 GiB, max sampled draw 291.8 W, temp ≤72 °C.
 
+MTP/lookup/min-p sweep on `edae06aa6` (4K–128K speed plus 262K/399K deep;
+all arms 5/5 recall at both depths): fixed-2 remains the best overall setting.
+Fixed-1 loses 10–15% deep/changed-turn decode (262K/399K warm 112.6/105.4 vs
+124.6/124.0 tok/s); fixed-3 is inconsistent (399K 127.9 but 262K 120.7, changed
+100.0 vs 112.9, worse prefill/4K). Adaptive-2 ties fixed-2 deep (124.8/124.7)
+but shrinks to 1 draft on some changed turns, lowering changed decode (126.4 vs
+146.7 tok/s avg) with no TTFT gain; adaptive-3 mirrors fixed-3. Lookup-8 stays
+on: on a 2,362-token copy/edit probe it decodes **233.3 vs 182.0 tok/s**
+(+28%, identical correct output). `draft-min-p` stays 0.5: 0 was slower and
+0.75 was within noise at deep. Final fixed-2 soak: **421/421 requests**, 0
+failed, VRAM 23,612 MiB, max draw 288.7 W, 70 °C.
+
 Not adopted after testing: `--kv-dtype nvfp4` (slower prefill/decode here),
 the upstream 4 MiB expert-round copy cap (inconsistent/regressive in our
 full matrix), larger 65,536-token spans, a recorded workload-specific
