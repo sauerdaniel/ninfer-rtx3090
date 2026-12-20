@@ -138,7 +138,7 @@ is parity. Frontend checks: old `reasoning_content` is dropped
 `/v1/rerank` returns 200 with Paris ranked first (score 0.9993). Quality mini
 **13/13**, smoke/tool calls pass, native agent **2/2** (13 turns, 11 streamed
 tools, 0 errors, model wall 50.4 s), Pi/OMP/Hermes pass; VRAM peak 23,668 MiB,
-host `MemAvailable` ≥20.9 GiB, max sampled draw 291.6 W, temp ≤70 °C.
+host `MemAvailable` ≥19.9 GiB, max sampled draw 291.6 W, temp ≤70 °C.
 
 ## Model artifact
 
