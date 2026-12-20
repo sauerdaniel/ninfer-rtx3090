@@ -60,6 +60,9 @@ with the following changes that passed A/B and quality gates on this profile:
 - batched asynchronous expert delivery copies and diagnostics
 - 8192-token prompt chunks with elastic-cache borrowing, adapted to the
   fixed-VA workspace arena (port of upstream `0d64a7ee2`)
+- AVX2/F16C single-input MXFP4 CPU-expert decode (port of upstream `2f9e760f8`)
+- Mistral 5 reasoning-history drop before the current turn and closed-thought
+  opened-answer frontend fixes (ports of upstream `f04e119e8` and `965986ff9`)
 
 Changes that regressed cold prefill or long-context decode in this 290 W,
 host-pinned profile were intentionally excluded, including the Flashbang ports,
@@ -118,8 +121,24 @@ zero errors), Pi/OMP/Hermes pass; VRAM peak 23,664–23,666 MiB, host
 
 Not adopted after testing: `--kv-dtype nvfp4` (slower prefill/decode here),
 the upstream 4 MiB expert-round copy cap (inconsistent/regressive in our
-full matrix), larger 65,536-token spans, and a recorded workload-specific
-expert profile (no gain).
+full matrix), larger 65,536-token spans, a recorded workload-specific
+expert profile (no gain), and a dense `--fast-prefill` retest with 8192-token
+chunks (64K 15.75 vs 14.65 s; 128K 32.63 vs 30.41 s). The upstream shared
+multi-slot recurrent verification-state change (`4ac269347`) is also not needed
+for this single-sequence profile: its verification trail fits without replay.
+
+### Small upstream fixes validation (2026-12-20)
+
+On the MTP profile with the AVX2 and frontend ports above: full held-out corpus
+perplexity **4.604185084190407** (376,740 scored tokens; `wikipedia_en`
+**5.831038705569265**, bit-identical to the no-fix baseline). The AVX2 path
+affects only ~0.03–0.19% of expert routes on this profile, so the speed matrix
+is parity. Frontend checks: old `reasoning_content` is dropped
+(35 vs 35 prompt tokens), `preserve_thinking` keeps it (3,399 tokens), and
+`/v1/rerank` returns 200 with Paris ranked first (score 0.9993). Quality mini
+**13/13**, smoke/tool calls pass, native agent **2/2** (13 turns, 11 streamed
+tools, 0 errors, model wall 50.4 s), Pi/OMP/Hermes pass; VRAM peak 23,668 MiB,
+host `MemAvailable` ≥20.9 GiB, max sampled draw 291.6 W, temp ≤70 °C.
 
 ## Model artifact
 
