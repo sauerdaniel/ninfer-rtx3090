@@ -21,7 +21,8 @@ Model weights are **not** included. See [Model artifact](#model-artifact) below.
 - Host cache: `--host-cache-mib 8192`
 - Dense weights / head: `--dense-bits mixed --lm-head-q6`
 - KV cache: `--kv-dtype fp8`
-- No MTP/speculation: `--spec none`
+- Speculation: `--spec mtp --draft-tokens 2 --lookup-ngram 8 --draft-min-p 0.5`
+  (validated MTP profile; `--spec none` remains the no-MTP baseline)
 - Structured output enabled; bearer authentication required for API routes
 
 Example server flags (the model path, API key, and chat template are deployment-specific):
@@ -41,7 +42,7 @@ Example server flags (the model path, API key, and chat template are deployment-
 --dense-bits mixed
 --lm-head-q6
 --expert-cache-adaptive
---spec none
+--spec mtp --draft-tokens 2 --lookup-ngram 8 --draft-min-p 0.5
 --structured-output
 ```
 
@@ -90,6 +91,35 @@ artifact and configuration:
 - Resources: VRAM peak 23,632–23,638 MiB; minimum host `MemAvailable`
   ≥20,738 MiB during tests; max sampled draw 291.8 W; max temperature 72 °C;
   startup ~36 s.
+
+### MTP + context lookup profile
+
+With `--spec mtp --draft-tokens 2 --lookup-ngram 8 --draft-min-p 0.5` on the
+same build and artifact, target verification remains lossless while decode and
+changed-turn generation improve substantially:
+
+| Metric | No MTP | MTP + lookup | Change |
+|---|---:|---:|---:|
+| Warm decode 4K code/prose | 121.3 / 120.9 tok/s | 127.6 / 117.2 tok/s | +5.2 / −3.1% |
+| Warm decode 32K code/prose | 117.3 / 116.2 | 133.6 / 126.8 | +13.9 / +9.1% |
+| Warm decode 64K code/prose | 114.4 / 116.5 | 120.8 / 122.8 | +5.6 / +5.4% |
+| Warm decode 128K code/prose | 111.5 / 111.8 | 119.2 / 118.3 | +6.9 / +5.8% |
+| Warm decode 262K | 93.1 | 120.9 | **+29.9%** |
+| Warm decode 399K | 95.0 | 110.6 | **+16.4%** |
+| Changed-turn decode 4K–128K | 99–115 tok/s | 130–141 tok/s | **+20–33%** |
+
+Tradeoffs: changed-turn TTFT is ~0–9 ms higher at 4K–128K and ~22–54 ms
+higher at 262K/399K; cold prefill is ~0.3–0.8% slower at 32K–399K (4K single
+run −4.3%) because MTP adds ~678 MiB of state and reduces the expert cache
+from ~15.2 GiB to ~14.5 GiB. MTP gates pass: mini quality **13/13**, recall
+**5/5** at 262K and 399K, native agent **2/2** (17 turns, 15 streamed tools,
+zero errors), Pi/OMP/Hermes pass; VRAM peak 23,664–23,666 MiB, host
+`MemAvailable` ≥16.5 GiB, max sampled draw 291.8 W, temp ≤72 °C.
+
+Not adopted after testing: `--kv-dtype nvfp4` (slower prefill/decode here),
+the upstream 4 MiB expert-round copy cap (inconsistent/regressive in our
+full matrix), larger 65,536-token spans, and a recorded workload-specific
+expert profile (no gain).
 
 ## Model artifact
 
