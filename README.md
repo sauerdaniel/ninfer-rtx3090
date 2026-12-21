@@ -152,6 +152,32 @@ is parity. Frontend checks: old `reasoning_content` is dropped
 tools, 0 errors, model wall 50.4 s), Pi/OMP/Hermes pass; VRAM peak 23,668 MiB,
 host `MemAvailable` ≥19.9 GiB, max sampled draw 291.6 W, temp ≤70 °C.
 
+### Upstream/fork scan (2026-12-21)
+
+Adopted two new upstream fixes after A/B validation on the production MTP profile:
+
+- **Long-reply tool-call checkpoint** (`c4669d593`, port of upstream `b136c7e47`):
+  when a reusable reply reaches its first tool call, its state is saved so a
+  continuation whose serialized tool arguments differ can reuse the generated
+  reply. In the changed-tool-argument replay test, cached prompt tokens rose from
+  **205/3,618 (5.7%, TTFT 1.07 s)** to **3,590/3,618 (99.2%, TTFT 0.13 s)**.
+- **Second-bank reclaim before prompt prefetch resume** (`3a9e326f6`, port of
+  upstream `58dddbf1a`): a full layer resuming a known prompt order takes back the
+  other lent bank before binding rows. Combined speed matrix: cold prefill
+  4K/32K/64K/128K **1.118/7.295/14.794/30.712 s**; deep warm decode 262K/399K
+  **127.3/124.7 tok/s**; recall 5/5 at both depths; mini 13/13, native agent 2/2,
+  Pi/OMP/Hermes and frontend checks pass.
+
+Reviewed and not adopted: the fork's per-request lookup gate (our always-on MTP
+profile needs a different MTP-round baseline), NMR1/compressed expert tiers and
+32 GB-host/disk paths (this profile pins experts in host RAM with no file misses),
+and the fork's prompt-span borrow fixes (our fixed-VA arena borrow is a different
+implementation and already validates at 262K–399K). Upstream single-token CPU row
+balancing is already represented by this fork's combined decode partition;
+SM120-only recurrence changes and non-Mistral families were skipped. Mistral 5
+DFlash2 remains unsupported upstream and was assessed as a poor VRAM trade on
+this 24 GB/400K profile. Skill and model artifact revisions are unchanged.
+
 ## Model artifact
 
 Download separately from Hugging Face:
